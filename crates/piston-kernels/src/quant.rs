@@ -842,11 +842,15 @@ fn mat_mat_mul_q8k(
     let blocks_len = cols / 256;
     let use_blk_major = simd.avx2
         && simd.fma
-        && batch >= 4
+        && batch >= 2
         && matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K);
     let padded_batch = if use_blk_major {
-        if batch == 4 {
+        if batch <= 4 {
             4
+        } else if batch <= 8 {
+            8
+        } else if batch <= 12 {
+            12
         } else {
             batch.next_multiple_of(8)
         }
