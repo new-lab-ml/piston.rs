@@ -55,6 +55,12 @@ impl GgufFile {
         Self::parse_backing(Backing::Owned(bytes))
     }
 
+    /// Returns the full underlying byte slice (mmap or owned buffer).
+    #[inline]
+    pub fn raw_bytes(&self) -> &[u8] {
+        self.backing.as_ref()
+    }
+
     /// Returns the raw byte slice for `tensor` without copying.
     pub fn tensor_bytes(&self, tensor: &TensorInfo) -> Result<&[u8], GgufError> {
         let data = self.backing.as_ref();
