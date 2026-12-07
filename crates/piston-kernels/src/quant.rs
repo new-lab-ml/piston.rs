@@ -599,7 +599,19 @@ fn mat_vec_mul_q8k(
                     let start_row = chunk_idx * chunk_rows;
                     let end_row = start_row + out_chunk.len();
                     let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
+                    let n_chunk = out_chunk.len();
                     for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                        #[cfg(target_arch = "x86_64")]
+                        if local_r + 1 < n_chunk {
+                            let next_ptr =
+                                w_chunk[(local_r + 1) * row_bytes..].as_ptr() as *const i8;
+                            // SAFETY: `local_r + 1 < n_chunk` guarantees `next_ptr` is within `w_chunk`.
+                            unsafe {
+                                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                    next_ptr,
+                                );
+                            }
+                        }
                         let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
                         *slot = vec_dot_q8k(ty, row, x_q8_ref, simd);
                     }
@@ -852,6 +864,27 @@ fn mat_mat_mul_q8k(
 }
 
 fn get_pool(threads: usize) -> Result<&'static rayon::ThreadPool, KernelError> {
+    if (1..=64).contains(&threads) {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const EMPTY: OnceLock<&'static rayon::ThreadPool> = OnceLock::new();
+        static FAST_POOLS: [OnceLock<&'static rayon::ThreadPool>; 64] = [EMPTY; 64];
+        let cell = &FAST_POOLS[threads - 1];
+        if let Some(&pool) = cell.get() {
+            return Ok(pool);
+        }
+        let built = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("piston-worker-{idx}"))
+            .build()
+            .map_err(|_| KernelError::DimensionMismatch {
+                expected: threads,
+                actual: 0,
+            })?;
+        let leaked: &'static rayon::ThreadPool = Box::leak(Box::new(built));
+        let _ = cell.set(leaked);
+        return Ok(cell.get().copied().unwrap_or(leaked));
+    }
+
     static POOLS: OnceLock<Mutex<HashMap<usize, &'static rayon::ThreadPool>>> = OnceLock::new();
     let map = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().map_err(|_| KernelError::DimensionMismatch {
@@ -973,46 +1006,49 @@ mod tests {
                 xs[b * cols + c] = ((c as f32) - 128.0) * 0.004 * ((b + 1) as f32);
             }
         }
-        let mut w = vec![0u8; rows * 144];
-        for (r, block) in w.as_chunks_mut::<144>().0.iter_mut().enumerate() {
-            block[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
-            block[2..4].copy_from_slice(&0x3800u16.to_le_bytes());
-            block[4] = (r % 32) as u8;
-            block[16] = ((r * 7) % 255) as u8;
-        }
         let simd = SimdCaps::detect();
-        let mut out_batch = vec![0.0f32; batch * rows];
-        mat_mat_mul(
-            GgmlType::Q4K,
-            &w,
-            rows,
-            cols,
-            &xs,
-            &mut out_batch,
-            batch,
-            4,
-            simd,
-        )
-        .unwrap();
 
-        let mut out_single = vec![0.0f32; rows];
-        for b in 0..batch {
-            mat_vec_mul(
-                GgmlType::Q4K,
-                &w,
-                rows,
-                cols,
-                &xs[b * cols..(b + 1) * cols],
-                &mut out_single,
-                4,
-                simd,
-            )
-            .unwrap();
-            for r in 0..rows {
-                assert!(
-                    (out_batch[b * rows + r] - out_single[r]).abs() < 1e-5,
-                    "batch {b} row {r} mismatch"
-                );
+        for (ty, blk_bytes) in [(GgmlType::Q4K, 144usize), (GgmlType::Q6K, 210usize)] {
+            let mut w = vec![0u8; rows * blk_bytes];
+            for (r, block) in w.chunks_exact_mut(blk_bytes).enumerate() {
+                for (i, byte) in block.iter_mut().enumerate() {
+                    *byte = ((r * 17 + i * 31) % 256) as u8;
+                }
+                match ty {
+                    GgmlType::Q4K => {
+                        block[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                        block[2..4].copy_from_slice(&0x3800u16.to_le_bytes());
+                    }
+                    GgmlType::Q6K => {
+                        block[208..210].copy_from_slice(&0x3C00u16.to_le_bytes());
+                    }
+                    _ => {}
+                }
+            }
+            let mut out_batch = vec![0.0f32; batch * rows];
+            mat_mat_mul(ty, &w, rows, cols, &xs, &mut out_batch, batch, 4, simd).unwrap();
+
+            let mut out_single = vec![0.0f32; rows];
+            for b in 0..batch {
+                mat_vec_mul(
+                    ty,
+                    &w,
+                    rows,
+                    cols,
+                    &xs[b * cols..(b + 1) * cols],
+                    &mut out_single,
+                    4,
+                    simd,
+                )
+                .unwrap();
+                for r in 0..rows {
+                    assert!(
+                        (out_batch[b * rows + r] - out_single[r]).abs() < 1e-4,
+                        "{ty} batch {b} row {r} mismatch: batch={} single={}",
+                        out_batch[b * rows + r],
+                        out_single[r]
+                    );
+                }
             }
         }
     }

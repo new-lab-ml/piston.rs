@@ -8,12 +8,57 @@ pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<(
             actual: out.len().min(weight.len()),
         });
     }
+    #[cfg(target_arch = "x86_64")]
+    if x.len() >= 16
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+        unsafe { rmsnorm_avx2(out, x, weight, eps) };
+        return Ok(());
+    }
     let ss: f32 = x.iter().map(|&v| v * v).sum();
     let inv_rms = 1.0 / (ss / x.len() as f32 + eps).sqrt();
     for i in 0..x.len() {
         out[i] = weight[i] * (inv_rms * x[i]);
     }
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rmsnorm_avx2(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_ps();
+    let chunks = x.len() / 8;
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= x.len()`.
+        unsafe {
+            let xv = _mm256_loadu_ps(x.as_ptr().add(i * 8));
+            acc = _mm256_fmadd_ps(xv, xv, acc);
+        }
+    }
+    let mut buf = [0.0f32; 8];
+    // SAFETY: `buf` is 8 f32 elements on the stack.
+    unsafe { _mm256_storeu_ps(buf.as_mut_ptr(), acc) };
+    let mut ss: f32 = buf.iter().sum();
+    for &v in &x[chunks * 8..] {
+        ss += v * v;
+    }
+    let inv_rms = 1.0 / (ss / x.len() as f32 + eps).sqrt();
+    let v_inv = _mm256_set1_ps(inv_rms);
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= out.len() == x.len() == weight.len()`.
+        unsafe {
+            let xv = _mm256_loadu_ps(x.as_ptr().add(i * 8));
+            let wv = _mm256_loadu_ps(weight.as_ptr().add(i * 8));
+            let res = _mm256_mul_ps(wv, _mm256_mul_ps(v_inv, xv));
+            _mm256_storeu_ps(out.as_mut_ptr().add(i * 8), res);
+        }
+    }
+    for i in (chunks * 8)..x.len() {
+        out[i] = weight[i] * (inv_rms * x[i]);
+    }
 }
 
 /// Applies Rotary Position Embedding (RoPE) in-place across `num_heads` heads of `head_dim`.
