@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-const SPIN_LIMIT: usize = 2000;
+const SPIN_LIMIT: usize = 150_000;
 
 struct PoolShared {
     num_threads: usize,

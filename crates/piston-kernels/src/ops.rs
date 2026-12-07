@@ -1,7 +1,5 @@
-use rayon::prelude::*;
-
 use crate::error::KernelError;
-use crate::quant::get_pool;
+use crate::pool::get_spin_pool;
 
 /// Computes RMS normalization: `out[i] = (x[i] / rms) * weight[i]`.
 pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<(), KernelError> {
@@ -131,13 +129,19 @@ pub fn rmsnorm_batch(
         }
         return Ok(());
     }
-    let pool = get_pool(workers)?;
-    pool.install(|| {
-        out[..expected]
-            .par_chunks_mut(dim)
-            .enumerate()
-            .try_for_each(|(b, out_row)| rmsnorm(out_row, &x[b * dim..(b + 1) * dim], weight, eps))
-    })
+    let out_ptr = out.as_mut_ptr() as usize;
+    get_spin_pool(workers).execute(|worker_id, n_workers| {
+        let chunk = batch.div_ceil(n_workers);
+        let b0 = worker_id * chunk;
+        let b1 = (b0 + chunk).min(batch);
+        for b in b0..b1 {
+            // SAFETY: `b0..b1` is disjoint across workers and `< batch`.
+            let out_row =
+                unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(b * dim), dim) };
+            let _ = rmsnorm(out_row, &x[b * dim..(b + 1) * dim], weight, eps);
+        }
+    });
+    Ok(())
 }
 
 /// Applies Rotary Position Embedding (RoPE) in-place across `num_heads` heads of `head_dim`.
@@ -316,12 +320,18 @@ pub fn swiglu_batch_fused(
         }
         return Ok(());
     }
-    let pool = get_pool(workers)?;
-    pool.install(|| {
-        out[..batch * ffn_dim]
-            .par_chunks_mut(ffn_dim)
-            .enumerate()
-            .for_each(|(b, dst)| eval_row(b, dst));
+    let out_ptr = out.as_mut_ptr() as usize;
+    get_spin_pool(workers).execute(|worker_id, n_workers| {
+        let chunk = batch.div_ceil(n_workers);
+        let b0 = worker_id * chunk;
+        let b1 = (b0 + chunk).min(batch);
+        for b in b0..b1 {
+            // SAFETY: `b0..b1` is disjoint across workers and `< batch`.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(b * ffn_dim), ffn_dim)
+            };
+            eval_row(b, dst);
+        }
     });
     Ok(())
 }
@@ -529,12 +539,157 @@ pub fn attention_gqa_batch(
         }
         return Ok(());
     }
-    let pool = get_pool(workers)?;
-    pool.install(|| {
-        out[..batch * q_dim]
-            .par_chunks_mut(q_dim)
-            .enumerate()
-            .for_each(|(b, out_b)| eval_item(b, out_b));
+    let out_ptr = out.as_mut_ptr() as usize;
+    get_spin_pool(workers).execute(|worker_id, n_workers| {
+        let chunk = batch.div_ceil(n_workers);
+        let b0 = worker_id * chunk;
+        let b1 = (b0 + chunk).min(batch);
+        for b in b0..b1 {
+            // SAFETY: `b0..b1` is disjoint across workers and `< batch`.
+            let out_b = unsafe {
+                std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(b * q_dim), q_dim)
+            };
+            eval_item(b, out_b);
+        }
+    });
+    Ok(())
+}
+
+/// Batched GQA attention with custom per-item ancestor lists `branch_parents[b]`
+/// (for Lookahead / Tree Speculative Decoding) attending over `k_cache[0..start_pos]`
+/// plus `k_cache[start_pos + p]` for each `p` in `branch_parents[b]`.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_gqa_batch_masked(
+    out: &mut [f32],
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    start_pos: usize,
+    branch_parents: &[&[usize]],
+    head_count: usize,
+    head_count_kv: usize,
+    head_dim: usize,
+    threads: usize,
+) -> Result<(), KernelError> {
+    let batch = branch_parents.len();
+    if batch == 0 || head_count == 0 {
+        return Ok(());
+    }
+    let kv_dim = head_count_kv * head_dim;
+    let q_dim = head_count * head_dim;
+    if q.len() < batch * q_dim || out.len() < batch * q_dim {
+        return Err(KernelError::DimensionMismatch {
+            expected: batch * q_dim,
+            actual: q.len().min(out.len()),
+        });
+    }
+
+    let kv_mul = (head_count / head_count_kv.max(1)).max(1);
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = head_dim >= 8
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma");
+
+    let eval_item = |b: usize, out_b: &mut [f32]| {
+        let parents = branch_parents[b];
+        let steps = start_pos + parents.len();
+        let mut att_stack = [0.0f32; 512];
+        let mut att_heap = Vec::new();
+        let att: &mut [f32] = if steps <= att_stack.len() {
+            &mut att_stack[..steps]
+        } else {
+            att_heap.resize(steps, 0.0);
+            &mut att_heap
+        };
+        let q_b = &q[b * q_dim..(b + 1) * q_dim];
+        for h in 0..head_count {
+            let q_head = &q_b[h * head_dim..(h + 1) * head_dim];
+            let kv_head = h / kv_mul;
+            for (t, score_slot) in att[..start_pos].iter_mut().enumerate() {
+                let k_off = t * kv_dim + kv_head * head_dim;
+                let k_head = &k_cache[k_off..k_off + head_dim];
+                #[cfg(target_arch = "x86_64")]
+                let dot = if use_avx2 {
+                    // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+                    unsafe { dot_f32_avx2(q_head, k_head) }
+                } else {
+                    dot_f32_scalar(q_head, k_head)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let dot = dot_f32_scalar(q_head, k_head);
+                *score_slot = dot * scale;
+            }
+            for (idx, &p_idx) in parents.iter().enumerate() {
+                let t = start_pos + p_idx;
+                let k_off = t * kv_dim + kv_head * head_dim;
+                let k_head = &k_cache[k_off..k_off + head_dim];
+                #[cfg(target_arch = "x86_64")]
+                let dot = if use_avx2 {
+                    // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+                    unsafe { dot_f32_avx2(q_head, k_head) }
+                } else {
+                    dot_f32_scalar(q_head, k_head)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let dot = dot_f32_scalar(q_head, k_head);
+                att[start_pos + idx] = dot * scale;
+            }
+
+            softmax_inplace(att);
+
+            let out_head = &mut out_b[h * head_dim..(h + 1) * head_dim];
+            out_head.fill(0.0);
+            for (t, &weight) in att[..start_pos].iter().enumerate() {
+                let v_off = t * kv_dim + kv_head * head_dim;
+                let v_head = &v_cache[v_off..v_off + head_dim];
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+                    unsafe { axpy_f32_avx2(out_head, v_head, weight) };
+                    continue;
+                }
+                for i in 0..head_dim {
+                    out_head[i] += weight * v_head[i];
+                }
+            }
+            for (idx, &p_idx) in parents.iter().enumerate() {
+                let weight = att[start_pos + idx];
+                let t = start_pos + p_idx;
+                let v_off = t * kv_dim + kv_head * head_dim;
+                let v_head = &v_cache[v_off..v_off + head_dim];
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+                    unsafe { axpy_f32_avx2(out_head, v_head, weight) };
+                    continue;
+                }
+                for i in 0..head_dim {
+                    out_head[i] += weight * v_head[i];
+                }
+            }
+        }
+    };
+
+    let workers = threads.max(1).min(batch);
+    if workers == 1 || batch < 4 {
+        for b in 0..batch {
+            eval_item(b, &mut out[b * q_dim..(b + 1) * q_dim]);
+        }
+        return Ok(());
+    }
+    let out_ptr = out.as_mut_ptr() as usize;
+    get_spin_pool(workers).execute(|worker_id, n_workers| {
+        let chunk = batch.div_ceil(n_workers);
+        let b0 = worker_id * chunk;
+        let b1 = (b0 + chunk).min(batch);
+        for b in b0..b1 {
+            // SAFETY: `b0..b1` is disjoint across workers and `< batch`.
+            let out_b = unsafe {
+                std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(b * q_dim), q_dim)
+            };
+            eval_item(b, out_b);
+        }
     });
     Ok(())
 }

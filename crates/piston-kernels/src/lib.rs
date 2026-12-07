@@ -10,8 +10,9 @@ pub mod simd_x86;
 
 pub use error::KernelError;
 pub use ops::{
-    add_inplace, attention_gqa, attention_gqa_batch, rmsnorm, rmsnorm_batch, rope_inplace,
-    rope_inplace_ext, softmax_inplace, swiglu_batch_fused, swiglu_inplace, top_k_softmax_routing,
+    add_inplace, attention_gqa, attention_gqa_batch, attention_gqa_batch_masked, rmsnorm,
+    rmsnorm_batch, rope_inplace, rope_inplace_ext, softmax_inplace, swiglu_batch_fused,
+    swiglu_inplace, top_k_softmax_routing,
 };
 pub use quant::{dequantize_row, mat_mat_mul, mat_vec_mul, vec_dot};
 pub use scratch::ScratchBuffer;

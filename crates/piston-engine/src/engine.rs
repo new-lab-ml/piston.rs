@@ -53,24 +53,48 @@ use piston_gguf::{GgmlType, GgufFile, TensorInfo};
 use piston_hw::{HardwareProfile, PlacementMode, PlacementPlan, plan_placement};
 use piston_io::{DiskWeightSource, MmapWeightSource, TensorRegion, WeightSource};
 use piston_kernels::{
-    ScratchBuffer, add_inplace, attention_gqa, attention_gqa_batch, dequantize_row, mat_mat_mul,
-    mat_vec_mul, rmsnorm, rmsnorm_batch, rope_inplace_ext, swiglu_batch_fused, swiglu_inplace,
-    top_k_softmax_routing,
+    ScratchBuffer, add_inplace, attention_gqa, attention_gqa_batch, attention_gqa_batch_masked,
+    dequantize_row, mat_mat_mul, mat_vec_mul, rmsnorm, rmsnorm_batch, rope_inplace_ext,
+    swiglu_batch_fused, swiglu_inplace, top_k_softmax_routing,
 };
+
+enum WeightBytes<'a> {
+    Pinned(&'a [u8]),
+    Cached(Arc<[u8]>),
+}
+
+impl std::ops::Deref for WeightBytes<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            WeightBytes::Pinned(s) => s,
+            WeightBytes::Cached(a) => a,
+        }
+    }
+}
 
 struct WeightStore {
     source: Arc<dyn WeightSource>,
     cache: WeightCache,
+    pinned_slots: Vec<Option<Arc<[u8]>>>,
+    pinned_hits: std::sync::atomic::AtomicU64,
 }
 
 impl WeightStore {
     #[inline]
-    fn load_bytes(&self, slot: &TensorSlot) -> Result<Arc<[u8]>, EngineError> {
-        Ok(self.cache.get_or_load(
+    fn load_bytes(&self, slot: &TensorSlot) -> Result<WeightBytes<'_>, EngineError> {
+        if let Some(Some(arc)) = self.pinned_slots.get(slot.index) {
+            self.pinned_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(WeightBytes::Pinned(arc));
+        }
+        Ok(WeightBytes::Cached(self.cache.get_or_load(
             WeightKey::tensor(slot.index),
             slot.region,
             self.source.as_ref(),
-        )?)
+        )?))
     }
 
     fn load_expert_bytes(
@@ -92,7 +116,9 @@ impl WeightStore {
     }
 
     fn stats(&self) -> CacheStats {
-        self.cache.stats()
+        let mut s = self.cache.stats();
+        s.hits += self.pinned_hits.load(std::sync::atomic::Ordering::Relaxed);
+        s
     }
 }
 
@@ -285,6 +311,7 @@ pub struct Engine {
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
     kv_pos: usize,
+    pending_eos: Option<u32>,
     token_history: Vec<u32>,
     drafter: NgramDrafter,
     scratch: ScratchBuffer,
@@ -456,7 +483,12 @@ impl Engine {
             plan,
             total_tensors,
             pinned_tensors: 0,
-            weights: WeightStore { source, cache },
+            weights: WeightStore {
+                source,
+                cache,
+                pinned_slots: vec![None; total_tensors],
+                pinned_hits: std::sync::atomic::AtomicU64::new(0),
+            },
             token_embd,
             output,
             output_norm,
@@ -464,6 +496,7 @@ impl Engine {
             k_cache,
             v_cache,
             kv_pos: 0,
+            pending_eos: None,
             token_history: Vec::new(),
             drafter: NgramDrafter::new(),
             scratch,
@@ -496,6 +529,7 @@ impl Engine {
     /// Clears conversation history and resets the KV cache position to zero.
     pub fn reset_context(&mut self) {
         self.kv_pos = 0;
+        self.pending_eos = None;
         self.token_history.clear();
         self.drafter.reset();
     }
@@ -579,6 +613,14 @@ impl Engine {
                 .is_ok()
             {
                 pinned_count += 1;
+                if let Ok(arc) = self.weights.cache.get_or_load(
+                    WeightKey::tensor(slot.index),
+                    slot.region,
+                    self.weights.source.as_ref(),
+                ) && let Some(entry) = self.weights.pinned_slots.get_mut(slot.index)
+                {
+                    *entry = Some(arc);
+                }
             }
             on_progress(LoadProgress {
                 pinned_tensors: pinned_count,
@@ -1104,7 +1146,7 @@ impl Engine {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<&[f32], EngineError> {
-        self.forward_batch_impl(tokens, start_pos, false, true)?;
+        self.forward_batch_impl(tokens, start_pos, false, true, None)?;
         Ok(&self.batch.logits[..tokens.len() * self.config.vocab_size])
     }
 
@@ -1114,6 +1156,7 @@ impl Engine {
         start_pos: usize,
         last_token_logits_only: bool,
         compute_logits: bool,
+        tree_mask: Option<(&[usize], &[&[usize]])>,
     ) -> Result<(), EngineError> {
         let batch = tokens.len();
         if batch == 0 {
@@ -1304,13 +1347,17 @@ impl Engine {
 
             let tr = if prof_on { Some(Instant::now()) } else { None };
             for b in 0..batch {
-                let pos = start_pos + b;
+                let rope_pos = if let Some((pos_offs, _)) = tree_mask {
+                    start_pos + pos_offs[b]
+                } else {
+                    start_pos + b
+                };
                 apply_partial_rope(
                     &mut self.batch.q[b * q_dim..(b + 1) * q_dim],
                     self.config.head_count,
                     self.config.head_dim,
                     self.config.rope_dim,
-                    pos,
+                    rope_pos,
                     self.config.rope_freq_base,
                     self.config.rope_freq_scale,
                     self.config.rope_attn_factor,
@@ -1322,14 +1369,14 @@ impl Engine {
                     self.config.head_count_kv,
                     self.config.head_dim,
                     self.config.rope_dim,
-                    pos,
+                    rope_pos,
                     self.config.rope_freq_base,
                     self.config.rope_freq_scale,
                     self.config.rope_attn_factor,
                     self.rope_factors.as_deref(),
                     self.config.neox_rope,
                 )?;
-                let k_off = pos * kv_dim;
+                let k_off = (start_pos + b) * kv_dim;
                 self.k_cache[l][k_off..k_off + kv_dim]
                     .copy_from_slice(&self.batch.k[b * kv_dim..(b + 1) * kv_dim]);
                 self.v_cache[l][k_off..k_off + kv_dim]
@@ -1340,18 +1387,33 @@ impl Engine {
             }
 
             let ta = if prof_on { Some(Instant::now()) } else { None };
-            attention_gqa_batch(
-                &mut self.batch.att_out,
-                &self.batch.q,
-                &self.k_cache[l],
-                &self.v_cache[l],
-                start_pos,
-                batch,
-                self.config.head_count,
-                self.config.head_count_kv,
-                self.config.head_dim,
-                threads,
-            )?;
+            if let Some((_, branch_parents)) = tree_mask {
+                attention_gqa_batch_masked(
+                    &mut self.batch.att_out,
+                    &self.batch.q,
+                    &self.k_cache[l],
+                    &self.v_cache[l],
+                    start_pos,
+                    branch_parents,
+                    self.config.head_count,
+                    self.config.head_count_kv,
+                    self.config.head_dim,
+                    threads,
+                )?;
+            } else {
+                attention_gqa_batch(
+                    &mut self.batch.att_out,
+                    &self.batch.q,
+                    &self.k_cache[l],
+                    &self.v_cache[l],
+                    start_pos,
+                    batch,
+                    self.config.head_count,
+                    self.config.head_count_kv,
+                    self.config.head_dim,
+                    threads,
+                )?;
+            }
             if let Some(t) = ta {
                 prof.attn_us += t.elapsed().as_micros() as u64;
             }
@@ -1742,15 +1804,24 @@ impl Engine {
         let bytes_before = self.weights.source.bytes_read();
         let eval_start = Instant::now();
         let mut pos = self.kv_pos;
-        let max_eval = prompt_tokens.len().min(max_ctx.saturating_sub(pos));
-        let prefill_tokens = &prompt_tokens[..max_eval];
+        let mut eval_buf = Vec::new();
+        let prefill_tokens: &[u32] = if let Some(eos) = self.pending_eos.take() {
+            eval_buf.reserve(1 + prompt_tokens.len());
+            eval_buf.push(eos);
+            eval_buf.extend_from_slice(&prompt_tokens);
+            let max_eval = eval_buf.len().min(max_ctx.saturating_sub(pos));
+            &eval_buf[..max_eval]
+        } else {
+            let max_eval = prompt_tokens.len().min(max_ctx.saturating_sub(pos));
+            &prompt_tokens[..max_eval]
+        };
         const PREFILL_CHUNK: usize = 32;
         let vocab = self.config.vocab_size;
 
         let num_chunks = prefill_tokens.len().div_ceil(PREFILL_CHUNK);
         for (c_idx, chunk) in prefill_tokens.chunks(PREFILL_CHUNK).enumerate() {
             let is_last = c_idx + 1 == num_chunks;
-            self.forward_batch_impl(chunk, pos, true, is_last)?;
+            self.forward_batch_impl(chunk, pos, true, is_last, None)?;
             self.token_history.extend_from_slice(chunk);
             pos += chunk.len();
         }
@@ -1760,7 +1831,7 @@ impl Engine {
             for (c_idx, chunk) in prefill_tokens.chunks(PREFILL_CHUNK).enumerate() {
                 if d_pos + chunk.len() <= draft.plan.working_context_tokens as usize {
                     let is_last = c_idx + 1 == d_chunks;
-                    draft.forward_batch_impl(chunk, d_pos, true, is_last)?;
+                    draft.forward_batch_impl(chunk, d_pos, true, is_last, None)?;
                     draft.token_history.extend_from_slice(chunk);
                     d_pos += chunk.len();
                 }
@@ -1782,11 +1853,7 @@ impl Engine {
 
         while generated_tokens < max_tokens && pos < max_ctx {
             if self.tokenizer.is_stop_token(next_tok) {
-                if pos < max_ctx {
-                    self.forward_token(next_tok, pos)?;
-                    self.token_history.push(next_tok);
-                    pos += 1;
-                }
+                self.pending_eos = Some(next_tok);
                 break;
             }
             if ttft_ms.is_none() {

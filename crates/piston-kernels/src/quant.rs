@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use piston_gguf::GgmlType;
@@ -8,13 +9,13 @@ use rayon::prelude::*;
 
 use crate::error::KernelError;
 use crate::f16::read_f16_le;
+use crate::pool::get_spin_pool;
 use crate::simd_x86::{
     BlockQ8K, quantize_row_q8_k, vec_dot_f16_simd, vec_dot_iq4_xs_q8_k, vec_dot_q4_k_q8_k,
     vec_dot_q4_k_q8_k_blk, vec_dot_q4_k_q8_k_blk8_rows2, vec_dot_q4_k_q8_k_rows2,
-    vec_dot_q4_k_q8_k_rows4, vec_dot_q4_k_q8_k_x4, vec_dot_q5_k_q8_k, vec_dot_q5_k_q8_k_blk,
-    vec_dot_q5_k_q8_k_rows2, vec_dot_q5_k_q8_k_x4, vec_dot_q6_k_q8_k, vec_dot_q6_k_q8_k_blk,
-    vec_dot_q6_k_q8_k_blk8_rows2, vec_dot_q6_k_q8_k_rows2, vec_dot_q6_k_q8_k_rows4,
-    vec_dot_q6_k_q8_k_x4, vec_dot_q8_0_q8_k,
+    vec_dot_q4_k_q8_k_x4, vec_dot_q5_k_q8_k, vec_dot_q5_k_q8_k_blk, vec_dot_q5_k_q8_k_rows2,
+    vec_dot_q5_k_q8_k_x4, vec_dot_q6_k_q8_k, vec_dot_q6_k_q8_k_blk, vec_dot_q6_k_q8_k_blk8_rows2,
+    vec_dot_q6_k_q8_k_rows2, vec_dot_q6_k_q8_k_x4, vec_dot_q8_0_q8_k,
 };
 
 pub(crate) const KVALUES_IQ4NL: [i8; 16] = [
@@ -592,110 +593,74 @@ fn mat_vec_mul_q8k(
             return Ok(());
         }
 
-        let pool = get_pool(workers)?;
+        let pool = get_spin_pool(workers);
         let x_q8_ref: &[BlockQ8K] = x_q8;
         let use_rows2 = matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K);
-        // Split into multiple work-stealing chunks per worker so OS scheduler jitter
-        // on one core does not stall the whole layer barrier, while keeping pairs aligned.
-        let chunk_rows = if use_rows2 {
-            let quads_per_chunk = ((rows / 4).div_ceil(workers * 2)).max(16);
-            (quads_per_chunk * 4).min(rows.max(4))
-        } else {
-            rows.div_ceil(workers * 2).max(32)
-        };
-        pool.install(|| {
-            out.par_chunks_mut(chunk_rows)
-                .enumerate()
-                .for_each(|(chunk_idx, out_chunk)| {
-                    let start_row = chunk_idx * chunk_rows;
-                    let end_row = start_row + out_chunk.len();
-                    let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
-                    let n_chunk = out_chunk.len();
+        let out_ptr = SyncMutPtr(out.as_mut_ptr());
+        pool.execute(|worker_id, n_workers| {
+            let chunk_rows = if use_rows2 {
+                let pairs_per_chunk = rows.div_ceil(2).div_ceil(n_workers);
+                (pairs_per_chunk * 2).max(2)
+            } else {
+                rows.div_ceil(n_workers)
+            };
+            let start_row = worker_id * chunk_rows;
+            if start_row >= rows {
+                return;
+            }
+            let end_row = (start_row + chunk_rows).min(rows);
+            let n_chunk = end_row - start_row;
+            let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
+            // SAFETY: `start_row..end_row` is disjoint per `worker_id` and within `out`.
+            let out_chunk = unsafe { out_ptr.slice_mut(start_row, n_chunk) };
 
-                    if use_rows2 {
-                        let mut local_r = 0usize;
-                        if matches!(ty, GgmlType::Q4K | GgmlType::Q6K) {
-                            while local_r + 4 <= n_chunk {
-                                #[cfg(target_arch = "x86_64")]
-                                if local_r + 7 < n_chunk {
-                                    // SAFETY: `local_r + 7 < n_chunk` guarantees next 4 rows are in `w_chunk`.
-                                    unsafe {
-                                        for k in 4..8 {
-                                            std::arch::x86_64::_mm_prefetch::<
-                                                { std::arch::x86_64::_MM_HINT_T0 },
-                                            >(
-                                                w_chunk[(local_r + k) * row_bytes..].as_ptr()
-                                                    as *const i8,
-                                            );
-                                        }
-                                    }
-                                }
-                                let rows4 = [
-                                    &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes],
-                                    &w_chunk[(local_r + 1) * row_bytes..(local_r + 2) * row_bytes],
-                                    &w_chunk[(local_r + 2) * row_bytes..(local_r + 3) * row_bytes],
-                                    &w_chunk[(local_r + 3) * row_bytes..(local_r + 4) * row_bytes],
-                                ];
-                                let vals = match ty {
-                                    GgmlType::Q4K => vec_dot_q4_k_q8_k_rows4(rows4, x_q8_ref, simd),
-                                    GgmlType::Q6K => vec_dot_q6_k_q8_k_rows4(rows4, x_q8_ref, simd),
-                                    _ => unreachable!(),
-                                };
-                                out_chunk[local_r..local_r + 4].copy_from_slice(&vals);
-                                local_r += 4;
-                            }
-                        }
-                        while local_r + 2 <= n_chunk {
-                            #[cfg(target_arch = "x86_64")]
-                            if local_r + 3 < n_chunk {
-                                // SAFETY: `local_r + 3 < n_chunk` guarantees both next rows are in `w_chunk`.
-                                unsafe {
-                                    std::arch::x86_64::_mm_prefetch::<
-                                        { std::arch::x86_64::_MM_HINT_T0 },
-                                    >(
-                                        w_chunk[(local_r + 2) * row_bytes..].as_ptr() as *const i8
-                                    );
-                                    std::arch::x86_64::_mm_prefetch::<
-                                        { std::arch::x86_64::_MM_HINT_T0 },
-                                    >(
-                                        w_chunk[(local_r + 3) * row_bytes..].as_ptr() as *const i8
-                                    );
-                                }
-                            }
-                            let r0 = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
-                            let r1 = &w_chunk[(local_r + 1) * row_bytes..(local_r + 2) * row_bytes];
-                            let vals = match ty {
-                                GgmlType::Q4K => vec_dot_q4_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
-                                GgmlType::Q5K => vec_dot_q5_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
-                                GgmlType::Q6K => vec_dot_q6_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
-                                _ => unreachable!(),
-                            };
-                            out_chunk[local_r] = vals[0];
-                            out_chunk[local_r + 1] = vals[1];
-                            local_r += 2;
-                        }
-                        if local_r < n_chunk {
-                            let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
-                            out_chunk[local_r] = vec_dot_q8k(ty, row, x_q8_ref, simd);
-                        }
-                    } else {
-                        for (local_r, slot) in out_chunk.iter_mut().enumerate() {
-                            #[cfg(target_arch = "x86_64")]
-                            if local_r + 1 < n_chunk {
-                                let next_ptr =
-                                    w_chunk[(local_r + 1) * row_bytes..].as_ptr() as *const i8;
-                                // SAFETY: `local_r + 1 < n_chunk` guarantees `next_ptr` is within `w_chunk`.
-                                unsafe {
-                                    std::arch::x86_64::_mm_prefetch::<
-                                        { std::arch::x86_64::_MM_HINT_T0 },
-                                    >(next_ptr);
-                                }
-                            }
-                            let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
-                            *slot = vec_dot_q8k(ty, row, x_q8_ref, simd);
+            if use_rows2 {
+                let mut local_r = 0usize;
+                while local_r + 2 <= n_chunk {
+                    #[cfg(target_arch = "x86_64")]
+                    if local_r + 3 < n_chunk {
+                        // SAFETY: `local_r + 3 < n_chunk` guarantees both next rows are in `w_chunk`.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                w_chunk[(local_r + 2) * row_bytes..].as_ptr() as *const i8,
+                            );
+                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                w_chunk[(local_r + 3) * row_bytes..].as_ptr() as *const i8,
+                            );
                         }
                     }
-                });
+                    let r0 = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                    let r1 = &w_chunk[(local_r + 1) * row_bytes..(local_r + 2) * row_bytes];
+                    let vals = match ty {
+                        GgmlType::Q4K => vec_dot_q4_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
+                        GgmlType::Q5K => vec_dot_q5_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
+                        GgmlType::Q6K => vec_dot_q6_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
+                        _ => unreachable!(),
+                    };
+                    out_chunk[local_r] = vals[0];
+                    out_chunk[local_r + 1] = vals[1];
+                    local_r += 2;
+                }
+                if local_r < n_chunk {
+                    let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                    out_chunk[local_r] = vec_dot_q8k(ty, row, x_q8_ref, simd);
+                }
+            } else {
+                for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                    #[cfg(target_arch = "x86_64")]
+                    if local_r + 1 < n_chunk {
+                        let next_ptr = w_chunk[(local_r + 1) * row_bytes..].as_ptr() as *const i8;
+                        // SAFETY: `local_r + 1 < n_chunk` guarantees `next_ptr` is within `w_chunk`.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                next_ptr,
+                            );
+                        }
+                    }
+                    let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                    *slot = vec_dot_q8k(ty, row, x_q8_ref, simd);
+                }
+            }
         });
         Ok(())
     })
@@ -717,6 +682,12 @@ fn vec_dot_q8k(ty: GgmlType, row: &[u8], x_q8: &[BlockQ8K], simd: SimdCaps) -> f
 struct SyncMutPtr(*mut f32);
 
 impl SyncMutPtr {
+    #[inline]
+    unsafe fn slice_mut(self, start: usize, len: usize) -> &'static mut [f32] {
+        // SAFETY: Caller guarantees `start..start+len` is in-bounds and disjoint across workers.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
+    }
+
     #[inline]
     unsafe fn write_at(self, idx: usize, val: f32) {
         // SAFETY: Caller guarantees `idx` is in-bounds and disjoint across threads.
@@ -1121,13 +1092,17 @@ fn mat_mat_mul_q8k(
             }
 
             let total_tiles = rows.div_ceil(R_TILE);
-            let pool = get_pool(workers)?;
-            pool.install(|| {
-                (0..total_tiles).into_par_iter().for_each(|tile_idx| {
+            let next_tile = AtomicUsize::new(0);
+            get_spin_pool(workers).execute(|_, _| {
+                loop {
+                    let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                    if tile_idx >= total_tiles {
+                        break;
+                    }
                     let r0 = tile_idx * R_TILE;
                     let r1 = (r0 + R_TILE).min(rows);
                     eval_row_tile(r0, r1);
-                });
+                }
             });
             return Ok(());
         }
