@@ -32,3 +32,7 @@ piston-io = { path = "crates/piston-io" }
 piston-cache = { path = "crates/piston-cache" }
 piston-kernels = { path = "crates/piston-kernels" }
 piston-engine = { path = "crates/piston-engine" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

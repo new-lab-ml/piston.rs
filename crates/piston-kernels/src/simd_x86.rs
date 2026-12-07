@@ -928,6 +928,268 @@ unsafe fn vec_dot_f16_avx2(weights: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// Computes `Q4_K · Q8_K` for 4 `Q8_K` vectors simultaneously, decoding each weight block once.
+pub fn vec_dot_q4_k_q8_k_x4(weights: &[u8], xs: [&[BlockQ8K]; 4], simd: SimdCaps) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if simd.avx512vnni && simd.avx512bw && simd.avx512vl {
+        // SAFETY: Runtime CPUID check via `SimdCaps` guarantees AVX-512 VNNI/BW/VL.
+        return unsafe { vec_dot_q4_k_q8_k_x4_vnni(weights, xs) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if simd.avx2 {
+        // SAFETY: Runtime CPUID check via `SimdCaps` guarantees AVX2.
+        return unsafe { vec_dot_q4_k_q8_k_x4_avx2(weights, xs) };
+    }
+    [
+        vec_dot_q4_k_q8_k(weights, xs[0], simd),
+        vec_dot_q4_k_q8_k(weights, xs[1], simd),
+        vec_dot_q4_k_q8_k(weights, xs[2], simd),
+        vec_dot_q4_k_q8_k(weights, xs[3], simd),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn vec_dot_q4_k_q8_k_x4_vnni(weights: &[u8], xs: [&[BlockQ8K]; 4]) -> [f32; 4] {
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mut sums = [0.0f32; 4];
+
+    for (blk_idx, block) in weights.as_chunks::<144>().0.iter().enumerate() {
+        let d = read_f16_le(&block[0..2]);
+        let dmin = read_f16_le(&block[2..4]);
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+
+        let xb0 = &xs[0][blk_idx];
+        let xb1 = &xs[1][blk_idx];
+        let xb2 = &xs[2][blk_idx];
+        let xb3 = &xs[3][blk_idx];
+
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+        let mut sm = [0i32; 4];
+
+        for c in 0..4 {
+            let j = c * 2;
+            let (sc1, m1) = get_scale_min_k4(j, scales);
+            let (sc2, m2) = get_scale_min_k4(j + 1, scales);
+            let vsc1 = _mm256_set1_epi32(sc1 as i32);
+            let vsc2 = _mm256_set1_epi32(sc2 as i32);
+
+            // SAFETY: `qs` is 128 bytes (`c*32 + 32 <= 128`), each `xb.qs` is 256 i8s.
+            unsafe {
+                let q_raw = _mm256_loadu_si256(qs.as_ptr().add(c * 32) as *const __m256i);
+                let q_lo = _mm256_and_si256(q_raw, mask_0f);
+                let q_hi = _mm256_and_si256(_mm256_srli_epi16(q_raw, 4), mask_0f);
+
+                macro_rules! step_x {
+                    ($xb:expr, $acc:expr, $sm_idx:expr) => {
+                        let x_lo =
+                            _mm256_loadu_si256($xb.qs.as_ptr().add(c * 64) as *const __m256i);
+                        let x_hi =
+                            _mm256_loadu_si256($xb.qs.as_ptr().add(c * 64 + 32) as *const __m256i);
+                        let d_lo = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q_lo, x_lo);
+                        let d_hi = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q_hi, x_hi);
+                        $acc = _mm256_add_epi32($acc, _mm256_mullo_epi32(d_lo, vsc1));
+                        $acc = _mm256_add_epi32($acc, _mm256_mullo_epi32(d_hi, vsc2));
+                        sm[$sm_idx] += (m1 as i32)
+                            * ($xb.bsums[c * 4] as i32 + $xb.bsums[c * 4 + 1] as i32)
+                            + (m2 as i32)
+                                * ($xb.bsums[c * 4 + 2] as i32 + $xb.bsums[c * 4 + 3] as i32);
+                    };
+                }
+                step_x!(xb0, acc0, 0);
+                step_x!(xb1, acc1, 1);
+                step_x!(xb2, acc2, 2);
+                step_x!(xb3, acc3, 3);
+            }
+        }
+        // SAFETY: `acc0..acc3` are valid `__m256i` registers.
+        unsafe {
+            sums[0] += xb0.d * (d * (hsum_i32_256(acc0) as f32) - dmin * (sm[0] as f32));
+            sums[1] += xb1.d * (d * (hsum_i32_256(acc1) as f32) - dmin * (sm[1] as f32));
+            sums[2] += xb2.d * (d * (hsum_i32_256(acc2) as f32) - dmin * (sm[2] as f32));
+            sums[3] += xb3.d * (d * (hsum_i32_256(acc3) as f32) - dmin * (sm[3] as f32));
+        }
+    }
+    sums
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vec_dot_q4_k_q8_k_x4_avx2(weights: &[u8], xs: [&[BlockQ8K]; 4]) -> [f32; 4] {
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut sums = [0.0f32; 4];
+
+    for (blk_idx, block) in weights.as_chunks::<144>().0.iter().enumerate() {
+        let d = read_f16_le(&block[0..2]);
+        let dmin = read_f16_le(&block[2..4]);
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+
+        let xb0 = &xs[0][blk_idx];
+        let xb1 = &xs[1][blk_idx];
+        let xb2 = &xs[2][blk_idx];
+        let xb3 = &xs[3][blk_idx];
+
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+        let mut sm = [0i32; 4];
+
+        for c in 0..4 {
+            let j = c * 2;
+            let (sc1, m1) = get_scale_min_k4(j, scales);
+            let (sc2, m2) = get_scale_min_k4(j + 1, scales);
+            let vsc1 = _mm256_set1_epi32(sc1 as i32);
+            let vsc2 = _mm256_set1_epi32(sc2 as i32);
+
+            // SAFETY: `qs` is 128 bytes, each `xb.qs` is 256 i8s.
+            unsafe {
+                let q_raw = _mm256_loadu_si256(qs.as_ptr().add(c * 32) as *const __m256i);
+                let q_lo = _mm256_and_si256(q_raw, mask_0f);
+                let q_hi = _mm256_and_si256(_mm256_srli_epi16(q_raw, 4), mask_0f);
+
+                macro_rules! step_x {
+                    ($xb:expr, $acc:expr, $sm_idx:expr) => {
+                        let x_lo =
+                            _mm256_loadu_si256($xb.qs.as_ptr().add(c * 64) as *const __m256i);
+                        let x_hi =
+                            _mm256_loadu_si256($xb.qs.as_ptr().add(c * 64 + 32) as *const __m256i);
+                        let d_lo = _mm256_madd_epi16(_mm256_maddubs_epi16(q_lo, x_lo), ones_16);
+                        let d_hi = _mm256_madd_epi16(_mm256_maddubs_epi16(q_hi, x_hi), ones_16);
+                        $acc = _mm256_add_epi32($acc, _mm256_mullo_epi32(d_lo, vsc1));
+                        $acc = _mm256_add_epi32($acc, _mm256_mullo_epi32(d_hi, vsc2));
+                        sm[$sm_idx] += (m1 as i32)
+                            * ($xb.bsums[c * 4] as i32 + $xb.bsums[c * 4 + 1] as i32)
+                            + (m2 as i32)
+                                * ($xb.bsums[c * 4 + 2] as i32 + $xb.bsums[c * 4 + 3] as i32);
+                    };
+                }
+                step_x!(xb0, acc0, 0);
+                step_x!(xb1, acc1, 1);
+                step_x!(xb2, acc2, 2);
+                step_x!(xb3, acc3, 3);
+            }
+        }
+        // SAFETY: `acc0..acc3` are valid `__m256i` registers.
+        unsafe {
+            sums[0] += xb0.d * (d * (hsum_i32_256(acc0) as f32) - dmin * (sm[0] as f32));
+            sums[1] += xb1.d * (d * (hsum_i32_256(acc1) as f32) - dmin * (sm[1] as f32));
+            sums[2] += xb2.d * (d * (hsum_i32_256(acc2) as f32) - dmin * (sm[2] as f32));
+            sums[3] += xb3.d * (d * (hsum_i32_256(acc3) as f32) - dmin * (sm[3] as f32));
+        }
+    }
+    sums
+}
+
+/// Computes `Q6_K · Q8_K` for 4 `Q8_K` vectors simultaneously, decoding each weight block once.
+pub fn vec_dot_q6_k_q8_k_x4(weights: &[u8], xs: [&[BlockQ8K]; 4], simd: SimdCaps) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if simd.avx512vnni && simd.avx512bw && simd.avx512vl {
+        // SAFETY: Runtime CPUID check via `SimdCaps` guarantees AVX-512 VNNI/BW/VL.
+        return unsafe { vec_dot_q6_k_q8_k_x4_vnni(weights, xs) };
+    }
+    [
+        vec_dot_q6_k_q8_k(weights, xs[0], simd),
+        vec_dot_q6_k_q8_k(weights, xs[1], simd),
+        vec_dot_q6_k_q8_k(weights, xs[2], simd),
+        vec_dot_q6_k_q8_k(weights, xs[3], simd),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn vec_dot_q6_k_q8_k_x4_vnni(weights: &[u8], xs: [&[BlockQ8K]; 4]) -> [f32; 4] {
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mask_03 = _mm256_set1_epi8(0x03);
+    let mut sums = [0.0f32; 4];
+
+    for (blk_idx, block) in weights.as_chunks::<210>().0.iter().enumerate() {
+        let ql_all = &block[0..128];
+        let qh_all = &block[128..192];
+        let sc_all = &block[192..208];
+        let d = read_f16_le(&block[208..210]);
+
+        let xb0 = &xs[0][blk_idx];
+        let xb1 = &xs[1][blk_idx];
+        let xb2 = &xs[2][blk_idx];
+        let xb3 = &xs[3][blk_idx];
+
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+        let mut sb = [0i32; 4];
+
+        for half in 0..2 {
+            let ql = &ql_all[half * 64..(half + 1) * 64];
+            let qh = &qh_all[half * 32..(half + 1) * 32];
+            let sc = &sc_all[half * 8..(half + 1) * 8];
+
+            // SAFETY: `ql` is 64 bytes, `qh` is 32 bytes, each `xb.qs` is 256 i8s.
+            unsafe {
+                let ql0 = _mm256_loadu_si256(ql.as_ptr() as *const __m256i);
+                let ql1 = _mm256_loadu_si256(ql.as_ptr().add(32) as *const __m256i);
+                let qh_v = _mm256_loadu_si256(qh.as_ptr() as *const __m256i);
+
+                let q1 = _mm256_or_si256(
+                    _mm256_and_si256(ql0, mask_0f),
+                    _mm256_slli_epi16(_mm256_and_si256(qh_v, mask_03), 4),
+                );
+                let q2 = _mm256_or_si256(
+                    _mm256_and_si256(ql1, mask_0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh_v, 2), mask_03), 4),
+                );
+                let q3 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), mask_0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh_v, 4), mask_03), 4),
+                );
+                let q4 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), mask_0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh_v, 6), mask_03), 4),
+                );
+
+                let qs_arr = [q1, q2, q3, q4];
+                for (k, &qv) in qs_arr.iter().enumerate() {
+                    let sc0 = sc[k * 2] as i8 as i32;
+                    let sc1 = sc[k * 2 + 1] as i8 as i32;
+                    let sc_v = _mm256_set_m128i(_mm_set1_epi32(sc1), _mm_set1_epi32(sc0));
+                    let x_off = half * 128 + k * 32;
+                    let b_off = half * 8 + k * 2;
+
+                    macro_rules! step_x6 {
+                        ($xb:expr, $acc:expr, $sb_idx:expr) => {
+                            let xv =
+                                _mm256_loadu_si256($xb.qs.as_ptr().add(x_off) as *const __m256i);
+                            let dot32 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), qv, xv);
+                            $acc = _mm256_add_epi32($acc, _mm256_mullo_epi32(dot32, sc_v));
+                            sb[$sb_idx] += sc0 * ($xb.bsums[b_off] as i32)
+                                + sc1 * ($xb.bsums[b_off + 1] as i32);
+                        };
+                    }
+                    step_x6!(xb0, acc0, 0);
+                    step_x6!(xb1, acc1, 1);
+                    step_x6!(xb2, acc2, 2);
+                    step_x6!(xb3, acc3, 3);
+                }
+            }
+        }
+        // SAFETY: `acc0..acc3` are valid `__m256i` registers.
+        unsafe {
+            sums[0] += d * xb0.d * ((hsum_i32_256(acc0) - 32 * sb[0]) as f32);
+            sums[1] += d * xb1.d * ((hsum_i32_256(acc1) - 32 * sb[1]) as f32);
+            sums[2] += d * xb2.d * ((hsum_i32_256(acc2) - 32 * sb[2]) as f32);
+            sums[3] += d * xb3.d * ((hsum_i32_256(acc3) - 32 * sb[3]) as f32);
+        }
+    }
+    sums
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
