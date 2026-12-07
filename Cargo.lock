@@ -222,6 +222,14 @@ name = "piston-i18n"
 version = "1.0.0"
 
 [[package]]
+name = "piston-io"
+version = "1.0.0"
+dependencies = [
+ "piston-gguf",
+ "thiserror",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
