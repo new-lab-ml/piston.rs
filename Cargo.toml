@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/piston-i18n",
+    "crates/piston-gguf",
+    "crates/piston-hw",
+    "crates/piston-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["new-lab-ml"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+memmap2 = "0.9"
+sysinfo = "0.33"
+thiserror = "2.0"
+
+piston-i18n = { path = "crates/piston-i18n" }
+piston-gguf = { path = "crates/piston-gguf" }
+piston-hw = { path = "crates/piston-hw" }

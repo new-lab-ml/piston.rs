@@ -1,0 +1,10 @@
+[package]
+name = "piston-gguf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+thiserror.workspace = true
