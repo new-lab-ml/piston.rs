@@ -149,6 +149,26 @@ mod tests {
         }
     }
 
+    fn assert_invariants(plan: &PlacementPlan, model: &ModelSummary) {
+        assert_eq!(
+            plan.pinned_ram_bytes + plan.dynamic_cache_ram_bytes + plan.disk_streamed_bytes,
+            model.total_tensor_bytes,
+            "all model tensor bytes must be accounted for across RAM and disk"
+        );
+        let weight_ram = plan.pinned_ram_bytes + plan.dynamic_cache_ram_bytes;
+        let total_ram = weight_ram + plan.estimated_kv_cache_bytes + plan.runtime_overhead_bytes;
+        if plan.safe_ram_budget_bytes >= plan.estimated_kv_cache_bytes + plan.runtime_overhead_bytes
+        {
+            assert!(
+                total_ram <= plan.safe_ram_budget_bytes,
+                "planned RAM usage ({total_ram}) must not exceed safe budget ({})",
+                plan.safe_ram_budget_bytes
+            );
+        } else {
+            assert_eq!(weight_ram, 0);
+        }
+    }
+
     #[test]
     fn small_dense_model_fits_in_full_ram() {
         let hw = sample_hw(16, 10);
@@ -180,6 +200,7 @@ mod tests {
         assert_eq!(plan.mode, PlacementMode::FullRam);
         assert_eq!(plan.disk_streamed_bytes, 0);
         assert_eq!(plan.recommended_threads, 6);
+        assert_invariants(&plan, &model);
     }
 
     #[test]
@@ -214,5 +235,74 @@ mod tests {
         assert!(plan.pinned_ram_bytes >= model.shared_critical_bytes + model.attention_bytes);
         assert!(plan.dynamic_cache_ram_bytes > 0);
         assert!(plan.disk_streamed_bytes > 0);
+        assert_invariants(&plan, &model);
+    }
+
+    #[test]
+    fn large_dense_model_streams_cold_layers_from_disk() {
+        let hw = sample_hw(16, 6);
+        let model = ModelSummary {
+            architecture: "llama".into(),
+            name: Some("Llama-14B-Q4".into()),
+            file_size_bytes: 9 * GIB,
+            tensor_data_offset: 4096,
+            total_tensor_bytes: 9 * GIB,
+            shared_critical_bytes: 600 * MIB,
+            attention_bytes: 2 * GIB,
+            dense_ffn_bytes: 9 * GIB - 2 * GIB - 600 * MIB,
+            moe_experts_bytes: 0,
+            other_bytes: 0,
+            tensor_count: 320,
+            block_count: Some(40),
+            context_length: Some(8192),
+            embedding_length: Some(5120),
+            head_count: Some(40),
+            head_count_kv: Some(8),
+            attention_key_length: Some(128),
+            expert_count: None,
+            expert_used_count: None,
+            vocab_size: Some(128_256),
+            quant_histogram: BTreeMap::new(),
+        };
+
+        let plan = plan_placement(&hw, &model);
+        assert_eq!(plan.mode, PlacementMode::HybridLayerStream);
+        assert_eq!(plan.pinned_ram_bytes, model.shared_critical_bytes);
+        assert!(plan.dynamic_cache_ram_bytes > 0);
+        assert!(plan.disk_streamed_bytes > 0);
+        assert_invariants(&plan, &model);
+    }
+
+    #[test]
+    fn tight_ram_falls_back_to_disk_stream_minimal() {
+        let hw = sample_hw(4, 2);
+        let model = ModelSummary {
+            architecture: "llama".into(),
+            name: Some("Huge-Dense".into()),
+            file_size_bytes: 12 * GIB,
+            tensor_data_offset: 4096,
+            total_tensor_bytes: 12 * GIB,
+            shared_critical_bytes: 2 * GIB,
+            attention_bytes: 4 * GIB,
+            dense_ffn_bytes: 6 * GIB,
+            moe_experts_bytes: 0,
+            other_bytes: 0,
+            tensor_count: 300,
+            block_count: Some(40),
+            context_length: Some(4096),
+            embedding_length: Some(4096),
+            head_count: Some(32),
+            head_count_kv: Some(8),
+            attention_key_length: Some(128),
+            expert_count: None,
+            expert_used_count: None,
+            vocab_size: Some(128_000),
+            quant_histogram: BTreeMap::new(),
+        };
+
+        let plan = plan_placement(&hw, &model);
+        assert_eq!(plan.mode, PlacementMode::DiskStreamMinimal);
+        assert!(plan.disk_streamed_bytes > 0);
+        assert_invariants(&plan, &model);
     }
 }
