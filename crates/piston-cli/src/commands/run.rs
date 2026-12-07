@@ -1,9 +1,9 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use piston_engine::{Engine, SamplerConfig};
-use piston_hw::format_bytes;
+use piston_hw::{PlacementMode, format_bytes};
 use piston_i18n::Lang;
 
 pub fn run(
@@ -14,12 +14,34 @@ pub fn run(
     threads: Option<usize>,
     lang: Lang,
 ) -> Result<()> {
+    let is_tty = io::stdout().is_terminal();
     println!(
         "{} {}...",
         lang.tr("Загрузка модели", "Loading model"),
         path.display()
     );
-    let mut engine = Engine::load(path, threads).with_context(|| {
+
+    let mut last_pct = usize::MAX;
+    let mut engine = Engine::load_with_progress(path, threads, |p| {
+        if is_tty && p.total_tensors_to_pin > 0 {
+            let pct = (p.pinned_tensors * 100) / p.total_tensors_to_pin;
+            if pct != last_pct
+                && (pct.is_multiple_of(5) || p.pinned_tensors == p.total_tensors_to_pin)
+            {
+                last_pct = pct;
+                print!(
+                    "\r{}: {:>3}% ({}/{} | {})",
+                    lang.tr("Закрепление весов", "Pinning weights"),
+                    pct,
+                    p.pinned_tensors,
+                    p.total_tensors_to_pin,
+                    format_bytes(p.pinned_bytes),
+                );
+                let _ = io::stdout().flush();
+            }
+        }
+    })
+    .with_context(|| {
         format!(
             "{}: {}",
             lang.tr("Не удалось загрузить модель", "Failed to load model"),
@@ -27,16 +49,41 @@ pub fn run(
         )
     })?;
 
+    if is_tty && last_pct != usize::MAX {
+        println!();
+    }
+
+    let cache_stats = engine.cache_stats();
+    let strategy = match engine.plan.mode {
+        PlacementMode::FullRam => "FullRam (RAM)",
+        PlacementMode::HybridMoeCache => "HybridMoeCache (RAM ↔ Disk)",
+        PlacementMode::HybridLayerStream => "HybridLayerStream (RAM ↔ Disk)",
+        PlacementMode::DiskStreamMinimal => "DiskStreamMinimal (RAM ↔ Disk)",
+    };
+    let moe_info = if engine.config.is_moe() {
+        format!(
+            " (MoE {}/{})",
+            engine.config.expert_used_count, engine.config.expert_count
+        )
+    } else {
+        String::new()
+    };
+
     println!(
-        "{}: {} | {}: {:?} | {}: {} | {}: {}",
+        "{}: {}{} | {}: {} | {}: {} | {}: {} | {}: {} ({}/{})",
         lang.tr("Архитектура", "Arch"),
         engine.config.architecture,
+        moe_info,
         lang.tr("Стратегия", "Strategy"),
-        engine.plan.mode,
+        strategy,
         lang.tr("Потоки", "Threads"),
         engine.plan.recommended_threads,
         lang.tr("Бюджет ОЗУ", "RAM budget"),
         format_bytes(engine.plan.safe_ram_budget_bytes),
+        lang.tr("Закреплено", "Pinned"),
+        format_bytes(cache_stats.pinned_bytes),
+        engine.pinned_tensors,
+        engine.total_tensors,
     );
 
     let sampler = SamplerConfig {
@@ -49,16 +96,9 @@ pub fn run(
         return Ok(());
     }
 
-    println!(
-        "{}\n",
-        lang.tr(
-            "Интерактивный режим (введите 'exit' для выхода):",
-            "Interactive mode (type 'exit' to quit):"
-        )
-    );
     let stdin = io::stdin();
     loop {
-        print!("> ");
+        print!("\n> ");
         io::stdout().flush()?;
         let mut line = String::new();
         if stdin.lock().read_line(&mut line)? == 0 {
@@ -71,8 +111,11 @@ pub fn run(
         if matches!(trimmed, "exit" | "quit" | "/exit" | "/quit") {
             break;
         }
+        if matches!(trimmed, "/reset" | "/clear") {
+            engine.reset_context();
+            continue;
+        }
         run_turn(&mut engine, trimmed, max_tokens, sampler, lang)?;
-        println!();
     }
 
     Ok(())
@@ -91,8 +134,16 @@ fn run_turn(
         let _ = io::stdout().flush();
     })?;
     println!();
+
+    let time_str = if stats.total_ms < 1000.0 {
+        format!("{:.0} {}", stats.total_ms, lang.tr("мс", "ms"))
+    } else {
+        format!("{:.2} {}", stats.total_ms / 1000.0, lang.tr("с", "s"))
+    };
+
     println!(
-        "\n[{} {} tok @ {:.1} tok/s | {} {} tok @ {:.1} tok/s | RAM: {} | {}: {:.0}%]",
+        "\n[{} | {} {} tok @ {:.1} tok/s | {} {} tok @ {:.1} tok/s | RAM: {} | {}: {:.0}% | {}: {}]",
+        time_str,
         lang.tr("промпт:", "prompt:"),
         stats.prompt_tokens,
         stats.prompt_eval_tok_per_sec,
@@ -102,19 +153,31 @@ fn run_turn(
         format_bytes(stats.cache_stats.used_bytes()),
         lang.tr("кэш", "cache"),
         stats.cache_stats.hit_rate() * 100.0,
+        lang.tr("диск", "disk"),
+        format_bytes(stats.turn_source_bytes_read),
     );
     Ok(())
 }
 
 fn format_chat_prompt(engine: &Engine, user_text: &str) -> String {
     // Detect chat template markers directly from the model's tokenizer vocabulary.
-    let encoded_phi = engine.tokenizer.encode("<|user|>", false);
-    if encoded_phi.len() == 1 {
+    if engine.tokenizer.encode("<|user|>", false).len() == 1 {
         return format!("<|user|>\n{user_text}<|end|>\n<|assistant|>\n");
     }
-    let encoded_chatml = engine.tokenizer.encode("<|im_start|>", false);
-    if encoded_chatml.len() == 1 {
+    if engine.tokenizer.encode("<|im_start|>", false).len() == 1 {
         return format!("<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n");
     }
-    user_text.to_string()
+    if engine.tokenizer.encode("<|start_header_id|>", false).len() == 1 {
+        return format!(
+            "<|start_header_id|>user<|end_header_id|>\n\n{user_text}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+    }
+    if engine.tokenizer.encode("<start_of_turn>", false).len() == 1 {
+        return format!("<start_of_turn>user\n{user_text}<end_of_turn>\n<start_of_turn>model\n");
+    }
+    if engine.context_used() > 0 {
+        format!("\n{user_text}")
+    } else {
+        user_text.to_string()
+    }
 }
