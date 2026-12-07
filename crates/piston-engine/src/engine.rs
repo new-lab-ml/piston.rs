@@ -1,16 +1,100 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+
+fn profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PISTON_PROFILE").is_some())
+}
+
+#[derive(Default)]
+struct StepProf {
+    qkv_us: u64,
+    attn_us: u64,
+    wo_us: u64,
+    ffn_up_us: u64,
+    swiglu_us: u64,
+    ffn_down_us: u64,
+    norm_rope_us: u64,
+    load_us: u64,
+    out_us: u64,
+}
+
+impl StepProf {
+    fn print(&self, label: &str, batch: usize) {
+        let total = self.qkv_us
+            + self.attn_us
+            + self.wo_us
+            + self.ffn_up_us
+            + self.swiglu_us
+            + self.ffn_down_us
+            + self.norm_rope_us
+            + self.load_us
+            + self.out_us;
+        eprintln!(
+            "[PROF {label} b={batch}] total={:.2}ms | qkv={:.2} attn={:.2} wo={:.2} ffn_up={:.2} swiglu={:.2} ffn_dn={:.2} nr={:.2} load={:.2} out={:.2}",
+            total as f64 / 1000.0,
+            self.qkv_us as f64 / 1000.0,
+            self.attn_us as f64 / 1000.0,
+            self.wo_us as f64 / 1000.0,
+            self.ffn_up_us as f64 / 1000.0,
+            self.swiglu_us as f64 / 1000.0,
+            self.ffn_down_us as f64 / 1000.0,
+            self.norm_rope_us as f64 / 1000.0,
+            self.load_us as f64 / 1000.0,
+            self.out_us as f64 / 1000.0,
+        );
+    }
+}
 
 use piston_cache::{CacheStats, WeightCache, WeightKey};
 use piston_gguf::{GgmlType, GgufFile, TensorInfo};
 use piston_hw::{HardwareProfile, PlacementMode, PlacementPlan, plan_placement};
 use piston_io::{DiskWeightSource, MmapWeightSource, TensorRegion, WeightSource};
 use piston_kernels::{
-    ScratchBuffer, attention_gqa, dequantize_row, mat_mat_mul, mat_vec_mul, rmsnorm,
-    rope_inplace_ext, swiglu_inplace, top_k_softmax_routing,
+    ScratchBuffer, add_inplace, attention_gqa, attention_gqa_batch, dequantize_row, mat_mat_mul,
+    mat_vec_mul, rmsnorm, rmsnorm_batch, rope_inplace_ext, swiglu_batch_fused, swiglu_inplace,
+    top_k_softmax_routing,
 };
+
+struct WeightStore {
+    source: Arc<dyn WeightSource>,
+    cache: WeightCache,
+}
+
+impl WeightStore {
+    #[inline]
+    fn load_bytes(&self, slot: &TensorSlot) -> Result<Arc<[u8]>, EngineError> {
+        Ok(self.cache.get_or_load(
+            WeightKey::tensor(slot.index),
+            slot.region,
+            self.source.as_ref(),
+        )?)
+    }
+
+    fn load_expert_bytes(
+        &self,
+        slot: &TensorSlot,
+        expert_idx: usize,
+        expert_count: usize,
+    ) -> Result<Arc<[u8]>, EngineError> {
+        let slice_len = slot.region.len / expert_count.max(1);
+        let region = TensorRegion {
+            file_offset: slot.region.file_offset + (expert_idx * slice_len) as u64,
+            len: slice_len,
+        };
+        Ok(self.cache.get_or_load(
+            WeightKey::expert(slot.index, expert_idx),
+            region,
+            self.source.as_ref(),
+        )?)
+    }
+
+    fn stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+}
 
 use crate::config::ModelConfig;
 use crate::error::EngineError;
@@ -193,9 +277,7 @@ pub struct Engine {
     pub plan: PlacementPlan,
     pub total_tensors: usize,
     pub pinned_tensors: usize,
-    source: Arc<dyn WeightSource>,
-    cache: WeightCache,
-    tensor_data_offset: u64,
+    weights: WeightStore,
     token_embd: TensorSlot,
     output: TensorSlot,
     output_norm: TensorSlot,
@@ -372,9 +454,7 @@ impl Engine {
             plan,
             total_tensors,
             pinned_tensors: 0,
-            source,
-            cache,
-            tensor_data_offset: gguf.tensor_data_offset,
+            weights: WeightStore { source, cache },
             token_embd,
             output,
             output_norm,
@@ -393,6 +473,11 @@ impl Engine {
         };
 
         engine.pin_critical_weights(&mut on_progress)?;
+        if engine.plan.mode == PlacementMode::FullRam {
+            // Release the 2+ GiB file mmap now that all weights are pinned in RAM cache.
+            drop(gguf);
+            engine.weights.source = Arc::new(DiskWeightSource::open(path)?);
+        }
         Ok(engine)
     }
 
@@ -403,7 +488,7 @@ impl Engine {
 
     /// Returns the current cache telemetry snapshot.
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache.stats()
+        self.weights.stats()
     }
 
     /// Clears conversation history and resets the KV cache position to zero.
@@ -482,11 +567,12 @@ impl Engine {
         let mut pinned_count = 0usize;
         for slot in &to_pin {
             if self
+                .weights
                 .cache
                 .pin(
                     WeightKey::tensor(slot.index),
                     slot.region,
-                    self.source.as_ref(),
+                    self.weights.source.as_ref(),
                 )
                 .is_ok()
             {
@@ -495,7 +581,7 @@ impl Engine {
             on_progress(LoadProgress {
                 pinned_tensors: pinned_count,
                 total_tensors_to_pin: total_to_pin,
-                pinned_bytes: self.cache.stats().pinned_bytes,
+                pinned_bytes: self.weights.cache.stats().pinned_bytes,
             });
         }
         self.pinned_tensors = pinned_count;
@@ -516,23 +602,13 @@ impl Engine {
         if self.norm_f32_cache.contains_key(&slot.index) {
             return Ok(());
         }
-        let raw = self.cache.get_or_load(
-            WeightKey::tensor(slot.index),
-            slot.region,
-            self.source.as_ref(),
-        )?;
         let mut out = vec![0.0f32; slot.cols];
-        dequantize_row(slot.ggml_type, &raw, &mut out)?;
+        {
+            let raw = self.weights.load_bytes(slot)?;
+            dequantize_row(slot.ggml_type, &raw, &mut out)?;
+        }
         self.norm_f32_cache.insert(slot.index, out);
         Ok(())
-    }
-
-    fn load_tensor_bytes(&self, slot: &TensorSlot) -> Result<Arc<[u8]>, EngineError> {
-        Ok(self.cache.get_or_load(
-            WeightKey::tensor(slot.index),
-            slot.region,
-            self.source.as_ref(),
-        )?)
     }
 
     /// Runs one forward pass for `token_id` at `pos`, updating KV caches and returning logits.
@@ -545,7 +621,7 @@ impl Engine {
             ));
         }
         let embd = self.config.embedding_length;
-        let embd_bytes = self.load_tensor_bytes(&self.token_embd)?;
+        let embd_bytes = self.weights.load_bytes(&self.token_embd)?;
         let row_bytes = self
             .token_embd
             .ggml_type
@@ -565,7 +641,11 @@ impl Engine {
         let simd = self.hw.simd;
         let threads = self.threads;
 
+        let prof_on = profile_enabled();
+        let mut prof = StepProf::default();
+
         for l in 0..self.config.block_count {
+            let t0 = if prof_on { Some(Instant::now()) } else { None };
             let attn_norm_w = &self.norm_f32_cache[&self.layers[l].attn_norm.index];
             rmsnorm(
                 &mut self.scratch.xb[..embd],
@@ -573,10 +653,18 @@ impl Engine {
                 attn_norm_w,
                 eps,
             )?;
+            if let Some(t) = t0 {
+                prof.norm_rope_us += t.elapsed().as_micros() as u64;
+            }
 
             match &self.layers[l].qkv {
                 QkvWeights::Fused { qkv } => {
-                    let w = self.load_tensor_bytes(qkv)?;
+                    let tl = if prof_on { Some(Instant::now()) } else { None };
+                    let w = self.weights.load_bytes(qkv)?;
+                    if let Some(t) = tl {
+                        prof.load_us += t.elapsed().as_micros() as u64;
+                    }
+                    let tm = if prof_on { Some(Instant::now()) } else { None };
                     mat_vec_mul(
                         qkv.ggml_type,
                         &w,
@@ -587,6 +675,9 @@ impl Engine {
                         threads,
                         simd,
                     )?;
+                    if let Some(t) = tm {
+                        prof.qkv_us += t.elapsed().as_micros() as u64;
+                    }
                     self.scratch.q.copy_from_slice(&self.fused_qkv_buf[..q_dim]);
                     self.scratch
                         .k
@@ -603,7 +694,7 @@ impl Engine {
                     k_bias,
                     v_bias,
                 } => {
-                    let wq = self.load_tensor_bytes(q)?;
+                    let wq = self.weights.load_bytes(q)?;
                     mat_vec_mul(
                         q.ggml_type,
                         &wq,
@@ -614,7 +705,7 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    let wk = self.load_tensor_bytes(k)?;
+                    let wk = self.weights.load_bytes(k)?;
                     mat_vec_mul(
                         k.ggml_type,
                         &wk,
@@ -625,7 +716,7 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    let wv = self.load_tensor_bytes(v)?;
+                    let wv = self.weights.load_bytes(v)?;
                     mat_vec_mul(
                         v.ggml_type,
                         &wv,
@@ -637,7 +728,7 @@ impl Engine {
                         simd,
                     )?;
                     if let Some(b) = q_bias {
-                        let raw_b = self.load_tensor_bytes(b)?;
+                        let raw_b = self.weights.load_bytes(b)?;
                         let mut b_f32 = vec![0.0f32; b.cols];
                         dequantize_row(b.ggml_type, &raw_b, &mut b_f32)?;
                         for (dst, &bv) in self.scratch.q.iter_mut().zip(b_f32.iter()) {
@@ -645,7 +736,7 @@ impl Engine {
                         }
                     }
                     if let Some(b) = k_bias {
-                        let raw_b = self.load_tensor_bytes(b)?;
+                        let raw_b = self.weights.load_bytes(b)?;
                         let mut b_f32 = vec![0.0f32; b.cols];
                         dequantize_row(b.ggml_type, &raw_b, &mut b_f32)?;
                         for (dst, &bv) in self.scratch.k.iter_mut().zip(b_f32.iter()) {
@@ -653,7 +744,7 @@ impl Engine {
                         }
                     }
                     if let Some(b) = v_bias {
-                        let raw_b = self.load_tensor_bytes(b)?;
+                        let raw_b = self.weights.load_bytes(b)?;
                         let mut b_f32 = vec![0.0f32; b.cols];
                         dequantize_row(b.ggml_type, &raw_b, &mut b_f32)?;
                         for (dst, &bv) in self.scratch.v.iter_mut().zip(b_f32.iter()) {
@@ -664,6 +755,7 @@ impl Engine {
             }
 
             // Apply RoPE across Q and K heads (supports partial rope_dim, LongRoPE factors, attn_factor).
+            let tr = if prof_on { Some(Instant::now()) } else { None };
             apply_partial_rope(
                 &mut self.scratch.q,
                 self.config.head_count,
@@ -693,8 +785,12 @@ impl Engine {
             let k_off = pos * kv_dim;
             self.k_cache[l][k_off..k_off + kv_dim].copy_from_slice(&self.scratch.k);
             self.v_cache[l][k_off..k_off + kv_dim].copy_from_slice(&self.scratch.v);
+            if let Some(t) = tr {
+                prof.norm_rope_us += t.elapsed().as_micros() as u64;
+            }
 
             // Attention
+            let ta = if prof_on { Some(Instant::now()) } else { None };
             attention_gqa(
                 &mut self.scratch.xb[..q_dim],
                 &self.scratch.q,
@@ -706,9 +802,17 @@ impl Engine {
                 self.config.head_count_kv,
                 self.config.head_dim,
             )?;
+            if let Some(t) = ta {
+                prof.attn_us += t.elapsed().as_micros() as u64;
+            }
 
+            let tl = if prof_on { Some(Instant::now()) } else { None };
             let wo_slot = &self.layers[l].attn_output;
-            let wo = self.load_tensor_bytes(wo_slot)?;
+            let wo = self.weights.load_bytes(wo_slot)?;
+            if let Some(t) = tl {
+                prof.load_us += t.elapsed().as_micros() as u64;
+            }
+            let tw = if prof_on { Some(Instant::now()) } else { None };
             mat_vec_mul(
                 wo_slot.ggml_type,
                 &wo,
@@ -719,11 +823,15 @@ impl Engine {
                 threads,
                 simd,
             )?;
+            if let Some(t) = tw {
+                prof.wo_us += t.elapsed().as_micros() as u64;
+            }
             for i in 0..embd {
                 self.scratch.x[i] += self.scratch.xb2[i];
             }
 
             // FFN block
+            let tn = if prof_on { Some(Instant::now()) } else { None };
             let ffn_norm_w = &self.norm_f32_cache[&self.layers[l].ffn_norm.index];
             rmsnorm(
                 &mut self.scratch.xb[..embd],
@@ -731,11 +839,19 @@ impl Engine {
                 ffn_norm_w,
                 eps,
             )?;
+            if let Some(t) = tn {
+                prof.norm_rope_us += t.elapsed().as_micros() as u64;
+            }
 
             match &self.layers[l].ffn {
                 FfnWeights::DenseFused { gate_up, down } => {
                     let ffn_dim = down.cols;
-                    let w_gu = self.load_tensor_bytes(gate_up)?;
+                    let tl = if prof_on { Some(Instant::now()) } else { None };
+                    let w_gu = self.weights.load_bytes(gate_up)?;
+                    if let Some(t) = tl {
+                        prof.load_us += t.elapsed().as_micros() as u64;
+                    }
+                    let tu = if prof_on { Some(Instant::now()) } else { None };
                     mat_vec_mul(
                         gate_up.ggml_type,
                         &w_gu,
@@ -746,6 +862,10 @@ impl Engine {
                         threads,
                         simd,
                     )?;
+                    if let Some(t) = tu {
+                        prof.ffn_up_us += t.elapsed().as_micros() as u64;
+                    }
+                    let ts = if prof_on { Some(Instant::now()) } else { None };
                     self.scratch.hb[..ffn_dim].copy_from_slice(&self.fused_ffn_buf[..ffn_dim]);
                     self.scratch.hb2[..ffn_dim]
                         .copy_from_slice(&self.fused_ffn_buf[ffn_dim..2 * ffn_dim]);
@@ -753,8 +873,16 @@ impl Engine {
                         &mut self.scratch.hb[..ffn_dim],
                         &self.scratch.hb2[..ffn_dim],
                     )?;
+                    if let Some(t) = ts {
+                        prof.swiglu_us += t.elapsed().as_micros() as u64;
+                    }
 
-                    let w_down = self.load_tensor_bytes(down)?;
+                    let tl2 = if prof_on { Some(Instant::now()) } else { None };
+                    let w_down = self.weights.load_bytes(down)?;
+                    if let Some(t) = tl2 {
+                        prof.load_us += t.elapsed().as_micros() as u64;
+                    }
+                    let td = if prof_on { Some(Instant::now()) } else { None };
                     mat_vec_mul(
                         down.ggml_type,
                         &w_down,
@@ -765,13 +893,16 @@ impl Engine {
                         threads,
                         simd,
                     )?;
+                    if let Some(t) = td {
+                        prof.ffn_down_us += t.elapsed().as_micros() as u64;
+                    }
                     for i in 0..embd {
                         self.scratch.x[i] += self.scratch.xb2[i];
                     }
                 }
                 FfnWeights::DenseSplit { gate, up, down } => {
                     let ffn_dim = down.cols;
-                    let w_g = self.load_tensor_bytes(gate)?;
+                    let w_g = self.weights.load_bytes(gate)?;
                     mat_vec_mul(
                         gate.ggml_type,
                         &w_g,
@@ -782,7 +913,7 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    let w_u = self.load_tensor_bytes(up)?;
+                    let w_u = self.weights.load_bytes(up)?;
                     mat_vec_mul(
                         up.ggml_type,
                         &w_u,
@@ -798,7 +929,7 @@ impl Engine {
                         &self.scratch.hb2[..ffn_dim],
                     )?;
 
-                    let w_down = self.load_tensor_bytes(down)?;
+                    let w_down = self.weights.load_bytes(down)?;
                     mat_vec_mul(
                         down.ggml_type,
                         &w_down,
@@ -822,7 +953,7 @@ impl Engine {
                     shared_up,
                     shared_down,
                 } => {
-                    let w_r = self.load_tensor_bytes(router)?;
+                    let w_r = self.weights.load_bytes(router)?;
                     mat_vec_mul(
                         router.ggml_type,
                         &w_r,
@@ -842,9 +973,9 @@ impl Engine {
                     let n_exps = self.config.expert_count.max(1);
                     let exp_ffn = down_exps.cols;
                     for (exp_id, weight) in selected {
-                        let wg = self.load_expert_slice(gate_exps, exp_id, n_exps)?;
-                        let wu = self.load_expert_slice(up_exps, exp_id, n_exps)?;
-                        let wd = self.load_expert_slice(down_exps, exp_id, n_exps)?;
+                        let wg = self.weights.load_expert_bytes(gate_exps, exp_id, n_exps)?;
+                        let wu = self.weights.load_expert_bytes(up_exps, exp_id, n_exps)?;
+                        let wd = self.weights.load_expert_bytes(down_exps, exp_id, n_exps)?;
 
                         mat_vec_mul(
                             gate_exps.ggml_type,
@@ -887,7 +1018,7 @@ impl Engine {
 
                     if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
                         let sh_dim = sd.cols;
-                        let wsg = self.load_tensor_bytes(sg)?;
+                        let wsg = self.weights.load_bytes(sg)?;
                         mat_vec_mul(
                             sg.ggml_type,
                             &wsg,
@@ -898,7 +1029,7 @@ impl Engine {
                             threads,
                             simd,
                         )?;
-                        let wsu = self.load_tensor_bytes(su)?;
+                        let wsu = self.weights.load_bytes(su)?;
                         mat_vec_mul(
                             su.ggml_type,
                             &wsu,
@@ -913,7 +1044,7 @@ impl Engine {
                             &mut self.scratch.hb[..sh_dim],
                             &self.scratch.hb2[..sh_dim],
                         )?;
-                        let wsd = self.load_tensor_bytes(sd)?;
+                        let wsd = self.weights.load_bytes(sd)?;
                         mat_vec_mul(
                             sd.ggml_type,
                             &wsd,
@@ -936,6 +1067,7 @@ impl Engine {
             }
         }
 
+        let to = if prof_on { Some(Instant::now()) } else { None };
         let out_norm_w = &self.norm_f32_cache[&self.output_norm.index];
         rmsnorm(
             &mut self.scratch.xb[..embd],
@@ -944,7 +1076,7 @@ impl Engine {
             eps,
         )?;
 
-        let out_w = self.load_tensor_bytes(&self.output)?;
+        let out_w = self.weights.load_bytes(&self.output)?;
         mat_vec_mul(
             self.output.ggml_type,
             &out_w,
@@ -955,6 +1087,10 @@ impl Engine {
             threads,
             simd,
         )?;
+        if let Some(t) = to {
+            prof.out_us += t.elapsed().as_micros() as u64;
+            prof.print("decode", 1);
+        }
 
         Ok(&self.scratch.logits)
     }
@@ -1002,7 +1138,7 @@ impl Engine {
         self.batch
             .ensure(batch, embd, q_dim, kv_dim, ffn_len, vocab);
 
-        let embd_bytes = self.load_tensor_bytes(&self.token_embd)?;
+        let embd_bytes = self.weights.load_bytes(&self.token_embd)?;
         let row_bytes = self
             .token_embd
             .ggml_type
@@ -1027,21 +1163,34 @@ impl Engine {
             )?;
         }
 
+        let prof_on = profile_enabled();
+        let mut prof = StepProf::default();
+
         for l in 0..self.config.block_count {
+            let tn = if prof_on { Some(Instant::now()) } else { None };
             let attn_norm_w = &self.norm_f32_cache[&self.layers[l].attn_norm.index];
-            for b in 0..batch {
-                rmsnorm(
-                    &mut self.batch.xb[b * embd..(b + 1) * embd],
-                    &self.batch.x[b * embd..(b + 1) * embd],
-                    attn_norm_w,
-                    eps,
-                )?;
+            rmsnorm_batch(
+                &mut self.batch.xb,
+                &self.batch.x,
+                attn_norm_w,
+                embd,
+                batch,
+                eps,
+                threads,
+            )?;
+            if let Some(t) = tn {
+                prof.norm_rope_us += t.elapsed().as_micros() as u64;
             }
 
             match &self.layers[l].qkv {
                 QkvWeights::Fused { qkv } => {
-                    let w = self.load_tensor_bytes(qkv)?;
+                    let tl = if prof_on { Some(Instant::now()) } else { None };
+                    let w = self.weights.load_bytes(qkv)?;
+                    if let Some(t) = tl {
+                        prof.load_us += t.elapsed().as_micros() as u64;
+                    }
                     let fused_rows = qkv.rows;
+                    let tm = if prof_on { Some(Instant::now()) } else { None };
                     mat_mat_mul(
                         qkv.ggml_type,
                         &w,
@@ -1053,6 +1202,9 @@ impl Engine {
                         threads,
                         simd,
                     )?;
+                    if let Some(t) = tm {
+                        prof.qkv_us += t.elapsed().as_micros() as u64;
+                    }
                     for b in 0..batch {
                         let src = &self.batch.qkv_fused[b * fused_rows..(b + 1) * fused_rows];
                         self.batch.q[b * q_dim..(b + 1) * q_dim].copy_from_slice(&src[..q_dim]);
@@ -1070,7 +1222,7 @@ impl Engine {
                     k_bias,
                     v_bias,
                 } => {
-                    let wq = self.load_tensor_bytes(q)?;
+                    let wq = self.weights.load_bytes(q)?;
                     mat_mat_mul(
                         q.ggml_type,
                         &wq,
@@ -1082,7 +1234,7 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    let wk = self.load_tensor_bytes(k)?;
+                    let wk = self.weights.load_bytes(k)?;
                     mat_mat_mul(
                         k.ggml_type,
                         &wk,
@@ -1094,7 +1246,7 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    let wv = self.load_tensor_bytes(v)?;
+                    let wv = self.weights.load_bytes(v)?;
                     mat_mat_mul(
                         v.ggml_type,
                         &wv,
@@ -1107,7 +1259,7 @@ impl Engine {
                         simd,
                     )?;
                     if let Some(bias) = q_bias {
-                        let raw_b = self.load_tensor_bytes(bias)?;
+                        let raw_b = self.weights.load_bytes(bias)?;
                         let mut b_f32 = vec![0.0f32; bias.cols];
                         dequantize_row(bias.ggml_type, &raw_b, &mut b_f32)?;
                         for b in 0..batch {
@@ -1120,7 +1272,7 @@ impl Engine {
                         }
                     }
                     if let Some(bias) = k_bias {
-                        let raw_b = self.load_tensor_bytes(bias)?;
+                        let raw_b = self.weights.load_bytes(bias)?;
                         let mut b_f32 = vec![0.0f32; bias.cols];
                         dequantize_row(bias.ggml_type, &raw_b, &mut b_f32)?;
                         for b in 0..batch {
@@ -1133,7 +1285,7 @@ impl Engine {
                         }
                     }
                     if let Some(bias) = v_bias {
-                        let raw_b = self.load_tensor_bytes(bias)?;
+                        let raw_b = self.weights.load_bytes(bias)?;
                         let mut b_f32 = vec![0.0f32; bias.cols];
                         dequantize_row(bias.ggml_type, &raw_b, &mut b_f32)?;
                         for b in 0..batch {
@@ -1148,6 +1300,7 @@ impl Engine {
                 }
             }
 
+            let tr = if prof_on { Some(Instant::now()) } else { None };
             for b in 0..batch {
                 let pos = start_pos + b;
                 apply_partial_rope(
@@ -1180,24 +1333,34 @@ impl Engine {
                 self.v_cache[l][k_off..k_off + kv_dim]
                     .copy_from_slice(&self.batch.v[b * kv_dim..(b + 1) * kv_dim]);
             }
-
-            for b in 0..batch {
-                let pos = start_pos + b;
-                attention_gqa(
-                    &mut self.batch.att_out[b * q_dim..(b + 1) * q_dim],
-                    &self.batch.q[b * q_dim..(b + 1) * q_dim],
-                    &self.k_cache[l],
-                    &self.v_cache[l],
-                    &mut self.scratch.att,
-                    pos,
-                    self.config.head_count,
-                    self.config.head_count_kv,
-                    self.config.head_dim,
-                )?;
+            if let Some(t) = tr {
+                prof.norm_rope_us += t.elapsed().as_micros() as u64;
             }
 
+            let ta = if prof_on { Some(Instant::now()) } else { None };
+            attention_gqa_batch(
+                &mut self.batch.att_out,
+                &self.batch.q,
+                &self.k_cache[l],
+                &self.v_cache[l],
+                start_pos,
+                batch,
+                self.config.head_count,
+                self.config.head_count_kv,
+                self.config.head_dim,
+                threads,
+            )?;
+            if let Some(t) = ta {
+                prof.attn_us += t.elapsed().as_micros() as u64;
+            }
+
+            let tl = if prof_on { Some(Instant::now()) } else { None };
             let wo_slot = &self.layers[l].attn_output;
-            let wo = self.load_tensor_bytes(wo_slot)?;
+            let wo = self.weights.load_bytes(wo_slot)?;
+            if let Some(t) = tl {
+                prof.load_us += t.elapsed().as_micros() as u64;
+            }
+            let tw = if prof_on { Some(Instant::now()) } else { None };
             mat_mat_mul(
                 wo_slot.ggml_type,
                 &wo,
@@ -1209,25 +1372,39 @@ impl Engine {
                 threads,
                 simd,
             )?;
-            for i in 0..(batch * embd) {
-                self.batch.x[i] += self.batch.xb2[i];
+            if let Some(t) = tw {
+                prof.wo_us += t.elapsed().as_micros() as u64;
             }
+            add_inplace(
+                &mut self.batch.x[..batch * embd],
+                &self.batch.xb2[..batch * embd],
+            );
 
+            let tn = if prof_on { Some(Instant::now()) } else { None };
             let ffn_norm_w = &self.norm_f32_cache[&self.layers[l].ffn_norm.index];
-            for b in 0..batch {
-                rmsnorm(
-                    &mut self.batch.xb[b * embd..(b + 1) * embd],
-                    &self.batch.x[b * embd..(b + 1) * embd],
-                    ffn_norm_w,
-                    eps,
-                )?;
+            rmsnorm_batch(
+                &mut self.batch.xb,
+                &self.batch.x,
+                ffn_norm_w,
+                embd,
+                batch,
+                eps,
+                threads,
+            )?;
+            if let Some(t) = tn {
+                prof.norm_rope_us += t.elapsed().as_micros() as u64;
             }
 
             match &self.layers[l].ffn {
                 FfnWeights::DenseFused { gate_up, down } => {
                     let ffn_dim = down.cols;
-                    let w_gu = self.load_tensor_bytes(gate_up)?;
+                    let tl = if prof_on { Some(Instant::now()) } else { None };
+                    let w_gu = self.weights.load_bytes(gate_up)?;
+                    if let Some(t) = tl {
+                        prof.load_us += t.elapsed().as_micros() as u64;
+                    }
                     let gu_rows = gate_up.rows;
+                    let tu = if prof_on { Some(Instant::now()) } else { None };
                     mat_mat_mul(
                         gate_up.ggml_type,
                         &w_gu,
@@ -1239,18 +1416,26 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    for b in 0..batch {
-                        let src = &self.batch.ffn_fused[b * gu_rows..(b + 1) * gu_rows];
-                        self.batch.hb[b * ffn_dim..(b + 1) * ffn_dim]
-                            .copy_from_slice(&src[..ffn_dim]);
-                        self.batch.hb2[b * ffn_dim..(b + 1) * ffn_dim]
-                            .copy_from_slice(&src[ffn_dim..2 * ffn_dim]);
-                        swiglu_inplace(
-                            &mut self.batch.hb[b * ffn_dim..(b + 1) * ffn_dim],
-                            &self.batch.hb2[b * ffn_dim..(b + 1) * ffn_dim],
-                        )?;
+                    if let Some(t) = tu {
+                        prof.ffn_up_us += t.elapsed().as_micros() as u64;
                     }
-                    let w_down = self.load_tensor_bytes(down)?;
+                    let ts = if prof_on { Some(Instant::now()) } else { None };
+                    swiglu_batch_fused(
+                        &mut self.batch.hb,
+                        &self.batch.ffn_fused,
+                        ffn_dim,
+                        batch,
+                        threads,
+                    )?;
+                    if let Some(t) = ts {
+                        prof.swiglu_us += t.elapsed().as_micros() as u64;
+                    }
+                    let tl2 = if prof_on { Some(Instant::now()) } else { None };
+                    let w_down = self.weights.load_bytes(down)?;
+                    if let Some(t) = tl2 {
+                        prof.load_us += t.elapsed().as_micros() as u64;
+                    }
+                    let td = if prof_on { Some(Instant::now()) } else { None };
                     mat_mat_mul(
                         down.ggml_type,
                         &w_down,
@@ -1262,13 +1447,17 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    for i in 0..(batch * embd) {
-                        self.batch.x[i] += self.batch.xb2[i];
+                    if let Some(t) = td {
+                        prof.ffn_down_us += t.elapsed().as_micros() as u64;
                     }
+                    add_inplace(
+                        &mut self.batch.x[..batch * embd],
+                        &self.batch.xb2[..batch * embd],
+                    );
                 }
                 FfnWeights::DenseSplit { gate, up, down } => {
                     let ffn_dim = down.cols;
-                    let w_g = self.load_tensor_bytes(gate)?;
+                    let w_g = self.weights.load_bytes(gate)?;
                     mat_mat_mul(
                         gate.ggml_type,
                         &w_g,
@@ -1280,7 +1469,7 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    let w_u = self.load_tensor_bytes(up)?;
+                    let w_u = self.weights.load_bytes(up)?;
                     mat_mat_mul(
                         up.ggml_type,
                         &w_u,
@@ -1298,7 +1487,7 @@ impl Engine {
                             &self.batch.hb2[b * ffn_dim..(b + 1) * ffn_dim],
                         )?;
                     }
-                    let w_down = self.load_tensor_bytes(down)?;
+                    let w_down = self.weights.load_bytes(down)?;
                     mat_mat_mul(
                         down.ggml_type,
                         &w_down,
@@ -1323,7 +1512,7 @@ impl Engine {
                     shared_up,
                     shared_down,
                 } => {
-                    let w_r = self.load_tensor_bytes(router)?;
+                    let w_r = self.weights.load_bytes(router)?;
                     let n_exps = self.config.expert_count.max(1);
                     let exp_ffn = down_exps.cols;
                     let mut router_logits = vec![0.0f32; batch * router.rows];
@@ -1347,9 +1536,9 @@ impl Engine {
                         let xb_b = &self.batch.xb[b * embd..(b + 1) * embd];
 
                         for (exp_id, weight) in selected {
-                            let wg = self.load_expert_slice(gate_exps, exp_id, n_exps)?;
-                            let wu = self.load_expert_slice(up_exps, exp_id, n_exps)?;
-                            let wd = self.load_expert_slice(down_exps, exp_id, n_exps)?;
+                            let wg = self.weights.load_expert_bytes(gate_exps, exp_id, n_exps)?;
+                            let wu = self.weights.load_expert_bytes(up_exps, exp_id, n_exps)?;
+                            let wd = self.weights.load_expert_bytes(down_exps, exp_id, n_exps)?;
                             mat_vec_mul(
                                 gate_exps.ggml_type,
                                 &wg,
@@ -1396,7 +1585,7 @@ impl Engine {
 
                     if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
                         let sh_dim = sd.cols;
-                        let wsg = self.load_tensor_bytes(sg)?;
+                        let wsg = self.weights.load_bytes(sg)?;
                         mat_mat_mul(
                             sg.ggml_type,
                             &wsg,
@@ -1408,7 +1597,7 @@ impl Engine {
                             threads,
                             simd,
                         )?;
-                        let wsu = self.load_tensor_bytes(su)?;
+                        let wsu = self.weights.load_bytes(su)?;
                         mat_mat_mul(
                             su.ggml_type,
                             &wsu,
@@ -1426,7 +1615,7 @@ impl Engine {
                                 &self.batch.hb2[b * sh_dim..(b + 1) * sh_dim],
                             )?;
                         }
-                        let wsd = self.load_tensor_bytes(sd)?;
+                        let wsd = self.weights.load_bytes(sd)?;
                         mat_mat_mul(
                             sd.ggml_type,
                             &wsd,
@@ -1447,9 +1636,13 @@ impl Engine {
         }
 
         if !compute_logits {
+            if prof_on {
+                prof.print("prefill_nologits", batch);
+            }
             return Ok(());
         }
 
+        let to = if prof_on { Some(Instant::now()) } else { None };
         let out_norm_w = &self.norm_f32_cache[&self.output_norm.index];
         if last_token_logits_only {
             let last_b = batch - 1;
@@ -1459,7 +1652,7 @@ impl Engine {
                 out_norm_w,
                 eps,
             )?;
-            let out_w = self.load_tensor_bytes(&self.output)?;
+            let out_w = self.weights.load_bytes(&self.output)?;
             mat_vec_mul(
                 self.output.ggml_type,
                 &out_w,
@@ -1470,6 +1663,10 @@ impl Engine {
                 threads,
                 simd,
             )?;
+            if let Some(t) = to {
+                prof.out_us += t.elapsed().as_micros() as u64;
+                prof.print("prefill", batch);
+            }
             return Ok(());
         }
 
@@ -1482,7 +1679,7 @@ impl Engine {
             )?;
         }
 
-        let out_w = self.load_tensor_bytes(&self.output)?;
+        let out_w = self.weights.load_bytes(&self.output)?;
         mat_mat_mul(
             self.output.ggml_type,
             &out_w,
@@ -1496,25 +1693,6 @@ impl Engine {
         )?;
 
         Ok(())
-    }
-
-    fn load_expert_slice(
-        &self,
-        slot: &TensorSlot,
-        expert_idx: usize,
-        expert_count: usize,
-    ) -> Result<Arc<[u8]>, EngineError> {
-        let slice_len = slot.region.len / expert_count.max(1);
-        let region = TensorRegion {
-            file_offset: slot.region.file_offset + (expert_idx * slice_len) as u64,
-            len: slice_len,
-        };
-        let _ = self.tensor_data_offset;
-        Ok(self.cache.get_or_load(
-            WeightKey::expert(slot.index, expert_idx),
-            region,
-            self.source.as_ref(),
-        )?)
     }
 
     /// Generates up to `max_tokens` from `prompt`, preserving KV cache and history across turns.
@@ -1559,7 +1737,7 @@ impl Engine {
         }
 
         let turn_start = Instant::now();
-        let bytes_before = self.source.bytes_read();
+        let bytes_before = self.weights.source.bytes_read();
         let eval_start = Instant::now();
         let mut pos = self.kv_pos;
         let max_eval = prompt_tokens.len().min(max_ctx.saturating_sub(pos));
@@ -1699,8 +1877,9 @@ impl Engine {
                     self.token_history.push(dtok);
                     generated_tokens += 1;
                 } else {
-                    // Sample the exact corrected token from the adjusted residual distribution.
-                    let corrected = sampler.sample(&mut self.scratch.logits, &self.token_history);
+                    // The repeat penalty is already applied by `verify_deterministic_draft`.
+                    let corrected =
+                        sampler.sample_without_penalty(&mut self.scratch.logits[..vocab]);
                     rejected_next = Some(corrected);
                     break;
                 }
@@ -1748,7 +1927,7 @@ impl Engine {
         };
         let throughput_tok_per_sec =
             (eval_count + generated_tokens) as f64 / (total_ms / 1000.0).max(1e-6);
-        let source_bytes_read = self.source.bytes_read();
+        let source_bytes_read = self.weights.source.bytes_read();
 
         Ok(GenerationStats {
             prompt_tokens: eval_count,
@@ -1761,7 +1940,7 @@ impl Engine {
             prompt_eval_tok_per_sec,
             eval_tok_per_sec,
             throughput_tok_per_sec,
-            cache_stats: self.cache.stats(),
+            cache_stats: self.cache_stats(),
             source_bytes_read,
             turn_source_bytes_read: source_bytes_read.saturating_sub(bytes_before),
         })

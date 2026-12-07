@@ -25,16 +25,31 @@ fn main() -> Result<()> {
             prompt,
             max_tokens,
             temp,
+            top_k,
+            top_p,
+            min_p,
+            repeat_penalty,
+            seed,
             threads,
             draft,
-        } => commands::run::run(
-            Path::new(&target),
-            draft.as_deref().map(Path::new),
-            prompt.as_deref(),
-            max_tokens,
-            temp,
-            threads,
-            lang,
-        ),
+        } => {
+            let sampler = piston_engine::SamplerConfig {
+                temperature: temp,
+                top_k,
+                top_p,
+                min_p,
+                repeat_penalty,
+                seed,
+            };
+            commands::run::run(
+                Path::new(&target),
+                draft.as_deref().map(Path::new),
+                prompt.as_deref(),
+                max_tokens,
+                sampler,
+                threads,
+                lang,
+            )
+        }
     }
 }

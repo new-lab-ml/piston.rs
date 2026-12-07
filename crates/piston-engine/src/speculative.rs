@@ -1,4 +1,4 @@
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::sampler::{Sampler, SamplerConfig, apply_repeat_penalty};
 
 /// Zero-model lossless drafter using prompt/history n-gram suffix matching
 /// (Prompt Lookup Decoding).
@@ -62,18 +62,7 @@ pub fn verify_deterministic_draft(
     }
 
     // Apply repeat penalty identically to `Sampler::sample` so verification matches.
-    if (sampler_cfg.repeat_penalty - 1.0).abs() > f32::EPSILON {
-        let window = recent_tokens.len().min(64);
-        for &tok in &recent_tokens[recent_tokens.len() - window..] {
-            if let Some(l) = logits.get_mut(tok as usize) {
-                if *l > 0.0 {
-                    *l /= sampler_cfg.repeat_penalty;
-                } else {
-                    *l *= sampler_cfg.repeat_penalty;
-                }
-            }
-        }
-    }
+    apply_repeat_penalty(logits, recent_tokens, sampler_cfg.repeat_penalty);
 
     if sampler_cfg.temperature <= 0.0 {
         let best = logits

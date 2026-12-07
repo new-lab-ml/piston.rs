@@ -61,8 +61,23 @@ pub enum Commands {
         #[arg(short = 'n', long, default_value_t = 256)]
         max_tokens: usize,
         /// Sampling temperature (0 = greedy)
-        #[arg(long, default_value_t = 0.7)]
+        #[arg(long, default_value_t = 0.6)]
         temp: f32,
+        /// Top-k sampling cutoff (0 = disabled)
+        #[arg(long, default_value_t = 40)]
+        top_k: usize,
+        /// Top-p (nucleus) sampling cutoff (1.0 = disabled)
+        #[arg(long, default_value_t = 0.9)]
+        top_p: f32,
+        /// Min-p sampling cutoff relative to the max probability (0 = disabled)
+        #[arg(long, default_value_t = 0.08)]
+        min_p: f32,
+        /// Repetition penalty (1.0 = disabled)
+        #[arg(long, default_value_t = 1.0)]
+        repeat_penalty: f32,
+        /// RNG seed for sampling
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
         /// Override worker thread count
         #[arg(short = 't', long)]
         threads: Option<usize>,

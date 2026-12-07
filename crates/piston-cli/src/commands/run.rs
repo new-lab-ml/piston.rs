@@ -11,7 +11,7 @@ pub fn run(
     draft_path: Option<&Path>,
     prompt: Option<&str>,
     max_tokens: usize,
-    temperature: f32,
+    sampler: SamplerConfig,
     threads: Option<usize>,
     lang: Lang,
 ) -> Result<()> {
@@ -105,11 +105,6 @@ pub fn run(
         })?)
     } else {
         None
-    };
-
-    let sampler = SamplerConfig {
-        temperature,
-        ..SamplerConfig::default()
     };
 
     if let Some(p) = prompt {
