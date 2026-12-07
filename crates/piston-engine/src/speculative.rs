@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use crate::sampler::{Sampler, SamplerConfig};
 
 /// Zero-model lossless drafter using prompt/history n-gram suffix matching
-/// and an online n-gram transition cache (Prompt Lookup Decoding).
+/// and a confidence-filtered online n-gram transition cache (Prompt Lookup Decoding).
 #[derive(Debug, Default)]
 pub struct NgramDrafter {
-    /// Maps a packed 2-token `(t_{i-2}, t_{i-1})` key to the most recent following token `t_i`.
-    bigram_next: HashMap<u64, u32>,
-    /// Maps a packed 3-token hash `(t_{i-3}, t_{i-2}, t_{i-1})` to the most recent `t_i`.
-    trigram_next: HashMap<u64, u32>,
+    /// Maps `(t_{i-2}, t_{i-1})` to `(predicted_next, repeated_confidence_count)`.
+    bigram_next: HashMap<u64, (u32, u16)>,
+    /// Maps 3-token hash `(t_{i-3}, t_{i-2}, t_{i-1})` to `(predicted_next, confidence)`.
+    trigram_next: HashMap<u64, (u32, u16)>,
     indexed_len: usize,
 }
 
@@ -27,11 +27,31 @@ impl NgramDrafter {
         for i in start..history.len() {
             if i >= 2 {
                 let k2 = pack2(history[i - 2], history[i - 1]);
-                self.bigram_next.insert(k2, history[i]);
+                self.bigram_next
+                    .entry(k2)
+                    .and_modify(|(tok, cnt)| {
+                        if *tok == history[i] {
+                            *cnt = cnt.saturating_add(1);
+                        } else {
+                            *tok = history[i];
+                            *cnt = 1;
+                        }
+                    })
+                    .or_insert((history[i], 1));
             }
             if i >= 3 {
                 let k3 = hash3(history[i - 3], history[i - 2], history[i - 1]);
-                self.trigram_next.insert(k3, history[i]);
+                self.trigram_next
+                    .entry(k3)
+                    .and_modify(|(tok, cnt)| {
+                        if *tok == history[i] {
+                            *cnt = cnt.saturating_add(1);
+                        } else {
+                            *tok = history[i];
+                            *cnt = 1;
+                        }
+                    })
+                    .or_insert((history[i], 1));
             }
         }
         self.indexed_len = history.len();
@@ -39,15 +59,15 @@ impl NgramDrafter {
 
     /// Proposes up to `max_draft` candidate continuation tokens based on `history`.
     ///
-    /// Uses exact 4-gram / 3-gram suffix matching so we only speculate when there is
-    /// a high-confidence match, avoiding wasted verification passes on open-ended text.
+    /// Uses exact 4-gram / 3-gram suffix matching first, then high-confidence
+    /// (repeated >= 2x) online trigram/bigram transitions.
     pub fn draft(&mut self, history: &[u32], max_draft: usize) -> Vec<u32> {
         if max_draft == 0 || history.len() < 4 {
             return Vec::new();
         }
         self.observe(history);
 
-        // Direct suffix search in recent history (longest n-gram match: 4, 3).
+        // 1. Direct suffix search in recent history (longest n-gram match: 4, 3).
         for ngram in [4usize, 3] {
             if history.len() <= ngram {
                 continue;
@@ -66,7 +86,36 @@ impl NgramDrafter {
             }
         }
 
-        Vec::new()
+        // 2. Confidence-filtered online trigram / bigram transitions (only when seen >= 2x).
+        let mut out = Vec::with_capacity(max_draft.min(4));
+        let mut ctx = [
+            history[history.len() - 3],
+            history[history.len() - 2],
+            history[history.len() - 1],
+        ];
+        for _ in 0..max_draft.min(4) {
+            let k3 = hash3(ctx[0], ctx[1], ctx[2]);
+            let next = self
+                .trigram_next
+                .get(&k3)
+                .filter(|(_, c)| *c >= 2)
+                .map(|(t, _)| *t)
+                .or_else(|| {
+                    let k2 = pack2(ctx[1], ctx[2]);
+                    self.bigram_next
+                        .get(&k2)
+                        .filter(|(_, c)| *c >= 2)
+                        .map(|(t, _)| *t)
+                });
+            match next {
+                Some(tok) => {
+                    out.push(tok);
+                    ctx = [ctx[1], ctx[2], tok];
+                }
+                None => break,
+            }
+        }
+        out
     }
 
     pub fn reset(&mut self) {
