@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use piston_gguf::GgmlType;
@@ -9,7 +8,6 @@ use rayon::prelude::*;
 
 use crate::error::KernelError;
 use crate::f16::read_f16_le;
-use crate::pool::get_spin_pool;
 use crate::simd_x86::{
     BlockQ8K, quantize_row_q8_k, vec_dot_f16_simd, vec_dot_iq4_xs_q8_k, vec_dot_q4_k_q8_k,
     vec_dot_q4_k_q8_k_x4, vec_dot_q5_k_q8_k, vec_dot_q5_k_q8_k_x4, vec_dot_q6_k_q8_k,
@@ -591,37 +589,33 @@ fn mat_vec_mul_q8k(
             return Ok(());
         }
 
-        let pool = get_spin_pool(workers);
+        let pool = get_pool(workers)?;
         let x_q8_ref: &[BlockQ8K] = x_q8;
-        let out_ptr = SyncMutPtr(out.as_mut_ptr());
-        let chunk_rows = 32usize.min(rows.div_ceil(workers).max(1));
-        let next_row = AtomicUsize::new(0);
-        pool.execute(|_worker_id, _num_workers| {
-            loop {
-                let start_row = next_row.fetch_add(chunk_rows, Ordering::Relaxed);
-                if start_row >= rows {
-                    break;
-                }
-                let end_row = (start_row + chunk_rows).min(rows);
-                for r in start_row..end_row {
-                    #[cfg(target_arch = "x86_64")]
-                    if r + 1 < end_row {
-                        let next_ptr = weights[(r + 1) * row_bytes..].as_ptr() as *const i8;
-                        // SAFETY: `r + 1 < end_row <= rows` guarantees `next_ptr` is within `weights`.
-                        unsafe {
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                                next_ptr,
-                            );
+        let chunk_rows = rows.div_ceil(workers);
+        pool.install(|| {
+            out.par_chunks_mut(chunk_rows)
+                .enumerate()
+                .for_each(|(chunk_idx, out_chunk)| {
+                    let start_row = chunk_idx * chunk_rows;
+                    let end_row = start_row + out_chunk.len();
+                    let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
+                    let n_chunk = out_chunk.len();
+                    for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                        #[cfg(target_arch = "x86_64")]
+                        if local_r + 1 < n_chunk {
+                            let next_ptr =
+                                w_chunk[(local_r + 1) * row_bytes..].as_ptr() as *const i8;
+                            // SAFETY: `local_r + 1 < n_chunk` guarantees `next_ptr` is within `w_chunk`.
+                            unsafe {
+                                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                    next_ptr,
+                                );
+                            }
                         }
+                        let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                        *slot = vec_dot_q8k(ty, row, x_q8_ref, simd);
                     }
-                    let row = &weights[r * row_bytes..(r + 1) * row_bytes];
-                    let val = vec_dot_q8k(ty, row, x_q8_ref, simd);
-                    // SAFETY: `[start_row..end_row)` is uniquely claimed via `fetch_add`.
-                    unsafe {
-                        out_ptr.write_at(r, val);
-                    }
-                }
-            }
+                });
         });
         Ok(())
     })
@@ -820,15 +814,12 @@ fn mat_mat_mul_q8k(
             return Ok(());
         }
 
-        let pool = get_spin_pool(workers);
-        let chunk_rows = 16usize.min(rows.div_ceil(workers).max(1));
-        let next_row = AtomicUsize::new(0);
-        pool.execute(|_worker_id, _num_workers| {
-            loop {
-                let start_row = next_row.fetch_add(chunk_rows, Ordering::Relaxed);
-                if start_row >= rows {
-                    break;
-                }
+        let pool = get_pool(workers)?;
+        let chunk_rows = rows.div_ceil(workers);
+        let num_chunks = rows.div_ceil(chunk_rows);
+        pool.install(|| {
+            (0..num_chunks).into_par_iter().for_each(|chunk_idx| {
+                let start_row = chunk_idx * chunk_rows;
                 let end_row = (start_row + chunk_rows).min(rows);
                 for r in start_row..end_row {
                     let row = &weights[r * row_bytes..(r + 1) * row_bytes];
@@ -849,7 +840,7 @@ fn mat_mat_mul_q8k(
                                 _ => unreachable!(),
                             };
                             for (k, &v) in vals.iter().enumerate() {
-                                // SAFETY: `[start_row..end_row)` is uniquely claimed via `fetch_add`.
+                                // SAFETY: `start_row..end_row` is disjoint per `chunk_idx`.
                                 unsafe {
                                     out_ptr.write_at((b + k) * rows + r, v);
                                 }
@@ -860,14 +851,14 @@ fn mat_mat_mul_q8k(
                     while b < batch {
                         let x_q8 = &x_q8_ref[b * blocks_len..(b + 1) * blocks_len];
                         let val = vec_dot_q8k(ty, row, x_q8, simd);
-                        // SAFETY: `[start_row..end_row)` is uniquely claimed via `fetch_add`.
+                        // SAFETY: `start_row..end_row` is disjoint per `chunk_idx`.
                         unsafe {
                             out_ptr.write_at(b * rows + r, val);
                         }
                         b += 1;
                     }
                 }
-            }
+            });
         });
         Ok(())
     })

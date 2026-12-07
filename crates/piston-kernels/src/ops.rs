@@ -74,21 +74,53 @@ pub fn rope_inplace(
     rope_freq_scale: f32,
     neox_style: bool,
 ) -> Result<(), KernelError> {
+    rope_inplace_ext(
+        vec,
+        num_heads,
+        head_dim,
+        pos,
+        rope_freq_base,
+        rope_freq_scale,
+        1.0,
+        None,
+        neox_style,
+    )
+}
+
+/// Extended RoPE supporting LongRoPE per-dimension frequency `factors` and `attn_factor` magnitude scaling.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_inplace_ext(
+    vec: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    rope_freq_base: f32,
+    rope_freq_scale: f32,
+    attn_factor: f32,
+    factors: Option<&[f32]>,
+    neox_style: bool,
+) -> Result<(), KernelError> {
     let expected = num_heads * head_dim;
-    if vec.len() != expected || !head_dim.is_multiple_of(2) {
+    let half = head_dim / 2;
+    if vec.len() != expected
+        || !head_dim.is_multiple_of(2)
+        || factors.is_some_and(|f| f.len() < half)
+    {
         return Err(KernelError::DimensionMismatch {
             expected,
             actual: vec.len(),
         });
     }
-    let half = head_dim / 2;
     let pos_f = (pos as f32) * rope_freq_scale;
     let freq_step = rope_freq_base.powf(-2.0 / head_dim as f32);
 
     if neox_style {
         let mut freq = 1.0f32;
         for i in 0..half {
-            let (sin, cos) = (pos_f * freq).sin_cos();
+            let ff = factors.map_or(1.0, |f| f[i]);
+            let (sin_raw, cos_raw) = ((pos_f * freq) / ff).sin_cos();
+            let sin = sin_raw * attn_factor;
+            let cos = cos_raw * attn_factor;
             freq *= freq_step;
             for h in 0..num_heads {
                 let base = h * head_dim;
@@ -100,8 +132,11 @@ pub fn rope_inplace(
         }
     } else {
         let mut freq = 1.0f32;
-        for i in (0..head_dim).step_by(2) {
-            let (sin, cos) = (pos_f * freq).sin_cos();
+        for (pair_idx, i) in (0..head_dim).step_by(2).enumerate() {
+            let ff = factors.map_or(1.0, |f| f[pair_idx]);
+            let (sin_raw, cos_raw) = ((pos_f * freq) / ff).sin_cos();
+            let sin = sin_raw * attn_factor;
+            let cos = cos_raw * attn_factor;
             freq *= freq_step;
             for h in 0..num_heads {
                 let base = h * head_dim;
@@ -140,11 +175,84 @@ pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) -> Result<(), KernelError> {
             actual: up.len(),
         });
     }
+    #[cfg(target_arch = "x86_64")]
+    if gate.len() >= 16
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+        unsafe { swiglu_avx2(gate, up) };
+        return Ok(());
+    }
     for (g, &u) in gate.iter_mut().zip(up.iter()) {
         let sig = 1.0 / (1.0 + (-*g).exp());
         *g = (*g * sig) * u;
     }
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_exp_neg_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    // Computes exp(-x) via range reduction: -x = n * ln(2) + r, |r| <= ln(2)/2.
+    let neg_x = _mm256_max_ps(
+        _mm256_min_ps(_mm256_sub_ps(_mm256_setzero_ps(), x), _mm256_set1_ps(88.0)),
+        _mm256_set1_ps(-88.0),
+    );
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let ln2_hi = _mm256_set1_ps(0.693_145_75);
+    let ln2_lo = _mm256_set1_ps(1.428_606_8e-6);
+
+    let fx = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+        neg_x, log2e,
+    ));
+    let r = _mm256_fnmadd_ps(fx, ln2_lo, _mm256_fnmadd_ps(fx, ln2_hi, neg_x));
+
+    // Degree-5 Taylor polynomial for exp(r) on [-0.3466, 0.3466]
+    let c5 = _mm256_set1_ps(1.0 / 120.0);
+    let c4 = _mm256_set1_ps(1.0 / 24.0);
+    let c3 = _mm256_set1_ps(1.0 / 6.0);
+    let c2 = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+
+    let mut p = _mm256_fmadd_ps(c5, r, c4);
+    p = _mm256_fmadd_ps(p, r, c3);
+    p = _mm256_fmadd_ps(p, r, c2);
+    p = _mm256_fmadd_ps(p, r, one);
+    p = _mm256_fmadd_ps(p, r, one);
+
+    // Multiply by 2^n via IEEE-754 exponent shift
+    let n = _mm256_cvtps_epi32(fx);
+    let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+        n,
+        _mm256_set1_epi32(127),
+    )));
+    _mm256_mul_ps(p, pow2n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn swiglu_avx2(gate: &mut [f32], up: &[f32]) {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0);
+    let chunks = gate.len() / 8;
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= gate.len() == up.len()`.
+        unsafe {
+            let g = _mm256_loadu_ps(gate.as_ptr().add(i * 8));
+            let u = _mm256_loadu_ps(up.as_ptr().add(i * 8));
+            let e = fast_exp_neg_avx2(g);
+            let sig = _mm256_div_ps(one, _mm256_add_ps(one, e));
+            let res = _mm256_mul_ps(_mm256_mul_ps(g, sig), u);
+            _mm256_storeu_ps(gate.as_mut_ptr().add(i * 8), res);
+        }
+    }
+    for i in (chunks * 8)..gate.len() {
+        let g = gate[i];
+        let sig = 1.0 / (1.0 + (-g).exp());
+        gate[i] = (g * sig) * up[i];
+    }
 }
 
 /// Grouped-Query Attention (GQA / MQA / MHA) for a single query position `pos`.
@@ -319,6 +427,22 @@ mod tests {
         let sum: f32 = logits.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
         assert!(logits[2] > logits[1] && logits[1] > logits[0]);
+    }
+
+    #[test]
+    fn swiglu_avx2_matches_scalar_reference() {
+        let orig: Vec<f32> = (-32..32).map(|i| i as f32 * 0.25).collect();
+        let up: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.1).collect();
+        let mut gate = orig.clone();
+        swiglu_inplace(&mut gate, &up).unwrap();
+        for i in 0..64 {
+            let expected = (orig[i] / (1.0 + (-orig[i]).exp())) * up[i];
+            assert!(
+                (gate[i] - expected).abs() < 1e-5,
+                "idx {i}: got {}, expected {expected}",
+                gate[i]
+            );
+        }
     }
 
     #[test]
