@@ -16,6 +16,9 @@ pub struct ModelConfig {
     pub head_dim: usize,
     pub rope_dim: usize,
     pub rope_freq_base: f32,
+    pub rope_freq_scale: f32,
+    pub rope_attn_factor: f32,
+    pub rope_orig_context_length: usize,
     pub rms_norm_eps: f32,
     pub neox_rope: bool,
     pub expert_count: usize,
@@ -70,6 +73,14 @@ impl ModelConfig {
             .map(|v| v as usize)
             .unwrap_or(head_dim);
         let rope_freq_base = get_f32("rope.freq_base").unwrap_or(10_000.0);
+        let rope_freq_scale = get_f32("rope.scaling.factor")
+            .filter(|&s| s > 0.0)
+            .map(|s| 1.0 / s)
+            .unwrap_or(1.0);
+        let rope_attn_factor = get_f32("rope.scaling.attn_factor").unwrap_or(1.0);
+        let rope_orig_context_length = get_u64("rope.scaling.original_context_length")
+            .map(|v| v as usize)
+            .unwrap_or(context_length);
         let rms_norm_eps = get_f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-5);
 
         let vocab_size = gguf
@@ -98,6 +109,9 @@ impl ModelConfig {
             head_dim,
             rope_dim,
             rope_freq_base,
+            rope_freq_scale,
+            rope_attn_factor,
+            rope_orig_context_length,
             rms_norm_eps,
             neox_rope,
             expert_count,

@@ -1,73 +1,24 @@
-use std::collections::HashMap;
-
 use crate::sampler::{Sampler, SamplerConfig};
 
 /// Zero-model lossless drafter using prompt/history n-gram suffix matching
-/// and a confidence-filtered online n-gram transition cache (Prompt Lookup Decoding).
+/// (Prompt Lookup Decoding).
 #[derive(Debug, Default)]
-pub struct NgramDrafter {
-    /// Maps `(t_{i-2}, t_{i-1})` to `(predicted_next, repeated_confidence_count)`.
-    bigram_next: HashMap<u64, (u32, u16)>,
-    /// Maps 3-token hash `(t_{i-3}, t_{i-2}, t_{i-1})` to `(predicted_next, confidence)`.
-    trigram_next: HashMap<u64, (u32, u16)>,
-    indexed_len: usize,
-}
+pub struct NgramDrafter;
 
 impl NgramDrafter {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Indexes any newly added tokens from `history` into the n-gram transition tables.
-    pub fn observe(&mut self, history: &[u32]) {
-        if history.len() <= self.indexed_len {
-            return;
-        }
-        let start = self.indexed_len.saturating_sub(3);
-        for i in start..history.len() {
-            if i >= 2 {
-                let k2 = pack2(history[i - 2], history[i - 1]);
-                self.bigram_next
-                    .entry(k2)
-                    .and_modify(|(tok, cnt)| {
-                        if *tok == history[i] {
-                            *cnt = cnt.saturating_add(1);
-                        } else {
-                            *tok = history[i];
-                            *cnt = 1;
-                        }
-                    })
-                    .or_insert((history[i], 1));
-            }
-            if i >= 3 {
-                let k3 = hash3(history[i - 3], history[i - 2], history[i - 1]);
-                self.trigram_next
-                    .entry(k3)
-                    .and_modify(|(tok, cnt)| {
-                        if *tok == history[i] {
-                            *cnt = cnt.saturating_add(1);
-                        } else {
-                            *tok = history[i];
-                            *cnt = 1;
-                        }
-                    })
-                    .or_insert((history[i], 1));
-            }
-        }
-        self.indexed_len = history.len();
+        Self
     }
 
     /// Proposes up to `max_draft` candidate continuation tokens based on `history`.
     ///
-    /// Uses exact 4-gram / 3-gram suffix matching first, then high-confidence
-    /// (repeated >= 2x) online trigram/bigram transitions.
+    /// Uses exact 4-gram / 3-gram suffix matching so we only speculate when there is
+    /// a high-confidence match, avoiding wasted verification passes on open-ended text.
     pub fn draft(&mut self, history: &[u32], max_draft: usize) -> Vec<u32> {
         if max_draft == 0 || history.len() < 4 {
             return Vec::new();
         }
-        self.observe(history);
 
-        // 1. Direct suffix search in recent history (longest n-gram match: 4, 3).
         for ngram in [4usize, 3] {
             if history.len() <= ngram {
                 continue;
@@ -86,43 +37,10 @@ impl NgramDrafter {
             }
         }
 
-        // 2. Confidence-filtered online trigram / bigram transitions (only when seen >= 2x).
-        let mut out = Vec::with_capacity(max_draft.min(4));
-        let mut ctx = [
-            history[history.len() - 3],
-            history[history.len() - 2],
-            history[history.len() - 1],
-        ];
-        for _ in 0..max_draft.min(4) {
-            let k3 = hash3(ctx[0], ctx[1], ctx[2]);
-            let next = self
-                .trigram_next
-                .get(&k3)
-                .filter(|(_, c)| *c >= 2)
-                .map(|(t, _)| *t)
-                .or_else(|| {
-                    let k2 = pack2(ctx[1], ctx[2]);
-                    self.bigram_next
-                        .get(&k2)
-                        .filter(|(_, c)| *c >= 2)
-                        .map(|(t, _)| *t)
-                });
-            match next {
-                Some(tok) => {
-                    out.push(tok);
-                    ctx = [ctx[1], ctx[2], tok];
-                }
-                None => break,
-            }
-        }
-        out
+        Vec::new()
     }
 
-    pub fn reset(&mut self) {
-        self.bigram_next.clear();
-        self.trigram_next.clear();
-        self.indexed_len = 0;
-    }
+    pub fn reset(&mut self) {}
 }
 
 /// Verifies a single deterministic draft token `draft_tok` against target `logits`
@@ -183,19 +101,6 @@ pub fn verify_deterministic_draft(
     // (p_target - p_draft_model)+ zeroes out `draft_tok`.
     logits[tid] = f32::NEG_INFINITY;
     false
-}
-
-#[inline]
-fn pack2(a: u32, b: u32) -> u64 {
-    ((a as u64) << 32) | (b as u64)
-}
-
-#[inline]
-fn hash3(a: u32, b: u32, c: u32) -> u64 {
-    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = h.rotate_left(27) ^ (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h
 }
 
 #[cfg(test)]

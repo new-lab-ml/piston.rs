@@ -208,8 +208,16 @@ fn run_turn(
 }
 
 fn format_chat_prompt(engine: &Engine, user_text: &str) -> String {
-    // Detect chat template markers directly from the model's tokenizer vocabulary.
+    // Detect chat template markers directly from the model's tokenizer vocabulary & metadata.
     if engine.tokenizer.encode("<|user|>", false).len() == 1 {
+        let no_newline = engine
+            .tokenizer
+            .chat_template
+            .as_deref()
+            .is_some_and(|tpl| tpl.contains("'|>' + message['content']"));
+        if no_newline {
+            return format!("<|user|>{user_text}<|end|><|assistant|>");
+        }
         return format!("<|user|>\n{user_text}<|end|>\n<|assistant|>\n");
     }
     if engine.tokenizer.encode("<|im_start|>", false).len() == 1 {

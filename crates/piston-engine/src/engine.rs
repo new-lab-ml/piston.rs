@@ -8,8 +8,8 @@ use piston_gguf::{GgmlType, GgufFile, TensorInfo};
 use piston_hw::{HardwareProfile, PlacementMode, PlacementPlan, plan_placement};
 use piston_io::{DiskWeightSource, MmapWeightSource, TensorRegion, WeightSource};
 use piston_kernels::{
-    ScratchBuffer, attention_gqa, dequantize_row, mat_mat_mul, mat_vec_mul, rmsnorm, rope_inplace,
-    swiglu_inplace, top_k_softmax_routing,
+    ScratchBuffer, attention_gqa, dequantize_row, mat_mat_mul, mat_vec_mul, rmsnorm,
+    rope_inplace_ext, swiglu_inplace, top_k_softmax_routing,
 };
 
 use crate::config::ModelConfig;
@@ -210,6 +210,7 @@ pub struct Engine {
     fused_qkv_buf: Vec<f32>,
     fused_ffn_buf: Vec<f32>,
     norm_f32_cache: HashMap<usize, Vec<f32>>,
+    rope_factors: Option<Vec<f32>>,
     threads: usize,
 }
 
@@ -333,6 +334,19 @@ impl Engine {
         }
 
         let working_ctx = (plan.working_context_tokens as usize).min(config.context_length);
+        let rope_factors_slot = if working_ctx > config.rope_orig_context_length {
+            opt_slot("rope_factors_long.weight")?.or(opt_slot("blk.0.rope_factors_long.weight")?)
+        } else {
+            opt_slot("rope_factors_short.weight")?.or(opt_slot("blk.0.rope_factors_short.weight")?)
+        };
+        let rope_factors = if let Some(rf) = rope_factors_slot {
+            let raw = source.read_region(rf.region)?;
+            let mut f32_buf = vec![0.0f32; rf.cols];
+            dequantize_row(rf.ggml_type, &raw, &mut f32_buf)?;
+            Some(f32_buf)
+        } else {
+            None
+        };
         let q_dim = config.head_count * config.head_dim;
         let kv_dim = config.head_count_kv * config.head_dim;
         let k_cache = vec![vec![0.0f32; working_ctx * kv_dim]; config.block_count];
@@ -375,6 +389,7 @@ impl Engine {
             fused_qkv_buf: vec![0.0; q_dim + 2 * kv_dim],
             fused_ffn_buf: vec![0.0; ffn_buf_len],
             norm_f32_cache: HashMap::new(),
+            rope_factors,
         };
 
         engine.pin_critical_weights(&mut on_progress)?;
@@ -648,7 +663,7 @@ impl Engine {
                 }
             }
 
-            // Apply RoPE across Q and K heads (supports partial rope_dim).
+            // Apply RoPE across Q and K heads (supports partial rope_dim, LongRoPE factors, attn_factor).
             apply_partial_rope(
                 &mut self.scratch.q,
                 self.config.head_count,
@@ -656,6 +671,9 @@ impl Engine {
                 self.config.rope_dim,
                 pos,
                 self.config.rope_freq_base,
+                self.config.rope_freq_scale,
+                self.config.rope_attn_factor,
+                self.rope_factors.as_deref(),
                 self.config.neox_rope,
             )?;
             apply_partial_rope(
@@ -665,6 +683,9 @@ impl Engine {
                 self.config.rope_dim,
                 pos,
                 self.config.rope_freq_base,
+                self.config.rope_freq_scale,
+                self.config.rope_attn_factor,
+                self.rope_factors.as_deref(),
                 self.config.neox_rope,
             )?;
 
@@ -945,16 +966,29 @@ impl Engine {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<&[f32], EngineError> {
+        self.forward_batch_impl(tokens, start_pos, false, true)?;
+        Ok(&self.batch.logits[..tokens.len() * self.config.vocab_size])
+    }
+
+    fn forward_batch_impl(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        last_token_logits_only: bool,
+        compute_logits: bool,
+    ) -> Result<(), EngineError> {
         let batch = tokens.len();
         if batch == 0 {
-            return Ok(&[]);
+            return Ok(());
         }
         let vocab = self.config.vocab_size;
         if batch == 1 {
             self.forward_token(tokens[0], start_pos)?;
-            self.batch.logits.resize(vocab, 0.0);
-            self.batch.logits[..vocab].copy_from_slice(&self.scratch.logits[..vocab]);
-            return Ok(&self.batch.logits[..vocab]);
+            if compute_logits {
+                self.batch.logits.resize(vocab, 0.0);
+                self.batch.logits[..vocab].copy_from_slice(&self.scratch.logits[..vocab]);
+            }
+            return Ok(());
         }
 
         let embd = self.config.embedding_length;
@@ -1123,6 +1157,9 @@ impl Engine {
                     self.config.rope_dim,
                     pos,
                     self.config.rope_freq_base,
+                    self.config.rope_freq_scale,
+                    self.config.rope_attn_factor,
+                    self.rope_factors.as_deref(),
                     self.config.neox_rope,
                 )?;
                 apply_partial_rope(
@@ -1132,6 +1169,9 @@ impl Engine {
                     self.config.rope_dim,
                     pos,
                     self.config.rope_freq_base,
+                    self.config.rope_freq_scale,
+                    self.config.rope_attn_factor,
+                    self.rope_factors.as_deref(),
                     self.config.neox_rope,
                 )?;
                 let k_off = pos * kv_dim;
@@ -1406,7 +1446,33 @@ impl Engine {
             }
         }
 
+        if !compute_logits {
+            return Ok(());
+        }
+
         let out_norm_w = &self.norm_f32_cache[&self.output_norm.index];
+        if last_token_logits_only {
+            let last_b = batch - 1;
+            rmsnorm(
+                &mut self.scratch.xb[..embd],
+                &self.batch.x[last_b * embd..(last_b + 1) * embd],
+                out_norm_w,
+                eps,
+            )?;
+            let out_w = self.load_tensor_bytes(&self.output)?;
+            mat_vec_mul(
+                self.output.ggml_type,
+                &out_w,
+                self.output.rows,
+                self.output.cols,
+                &self.scratch.xb[..embd],
+                &mut self.scratch.logits,
+                threads,
+                simd,
+            )?;
+            return Ok(());
+        }
+
         for b in 0..batch {
             rmsnorm(
                 &mut self.batch.xb[b * embd..(b + 1) * embd],
@@ -1429,7 +1495,7 @@ impl Engine {
             simd,
         )?;
 
-        Ok(&self.batch.logits[..batch * vocab])
+        Ok(())
     }
 
     fn load_expert_slice(
@@ -1498,30 +1564,28 @@ impl Engine {
         let mut pos = self.kv_pos;
         let max_eval = prompt_tokens.len().min(max_ctx.saturating_sub(pos));
         let prefill_tokens = &prompt_tokens[..max_eval];
-        const PREFILL_CHUNK: usize = 16;
+        const PREFILL_CHUNK: usize = 32;
         let vocab = self.config.vocab_size;
 
-        for chunk in prefill_tokens.chunks(PREFILL_CHUNK) {
-            self.forward_batch(chunk, pos)?;
+        let num_chunks = prefill_tokens.len().div_ceil(PREFILL_CHUNK);
+        for (c_idx, chunk) in prefill_tokens.chunks(PREFILL_CHUNK).enumerate() {
+            let is_last = c_idx + 1 == num_chunks;
+            self.forward_batch_impl(chunk, pos, true, is_last)?;
             self.token_history.extend_from_slice(chunk);
             pos += chunk.len();
         }
         if let Some(draft) = draft_engine.as_deref_mut() {
             let mut d_pos = draft.kv_pos;
-            for chunk in prefill_tokens.chunks(PREFILL_CHUNK) {
+            let d_chunks = prefill_tokens.len().div_ceil(PREFILL_CHUNK);
+            for (c_idx, chunk) in prefill_tokens.chunks(PREFILL_CHUNK).enumerate() {
                 if d_pos + chunk.len() <= draft.plan.working_context_tokens as usize {
-                    draft.forward_batch(chunk, d_pos)?;
+                    let is_last = c_idx + 1 == d_chunks;
+                    draft.forward_batch_impl(chunk, d_pos, true, is_last)?;
                     draft.token_history.extend_from_slice(chunk);
                     d_pos += chunk.len();
                 }
             }
             draft.kv_pos = d_pos;
-        }
-        if !prefill_tokens.is_empty() {
-            let last_chunk_len = ((prefill_tokens.len() - 1) % PREFILL_CHUNK) + 1;
-            let last_off = (last_chunk_len - 1) * vocab;
-            self.scratch.logits[..vocab]
-                .copy_from_slice(&self.batch.logits[last_off..last_off + vocab]);
         }
         let eval_count = prefill_tokens.len();
         let prompt_elapsed = eval_start.elapsed().as_secs_f64().max(1e-6);
@@ -1704,6 +1768,7 @@ impl Engine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_partial_rope(
     vec: &mut [f32],
     num_heads: usize,
@@ -1711,23 +1776,38 @@ fn apply_partial_rope(
     rope_dim: usize,
     pos: usize,
     rope_freq_base: f32,
+    rope_freq_scale: f32,
+    attn_factor: f32,
+    factors: Option<&[f32]>,
     neox_style: bool,
 ) -> Result<(), EngineError> {
     if rope_dim >= head_dim {
-        rope_inplace(
+        rope_inplace_ext(
             vec,
             num_heads,
             head_dim,
             pos,
             rope_freq_base,
-            1.0,
+            rope_freq_scale,
+            attn_factor,
+            factors,
             neox_style,
         )?;
         return Ok(());
     }
     for h in 0..num_heads {
         let slice = &mut vec[h * head_dim..h * head_dim + rope_dim];
-        rope_inplace(slice, 1, rope_dim, pos, rope_freq_base, 1.0, neox_style)?;
+        rope_inplace_ext(
+            slice,
+            1,
+            rope_dim,
+            pos,
+            rope_freq_base,
+            rope_freq_scale,
+            attn_factor,
+            factors,
+            neox_style,
+        )?;
     }
     Ok(())
 }

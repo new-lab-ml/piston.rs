@@ -17,6 +17,7 @@ pub struct Tokenizer {
     pub eos_token_id: Option<u32>,
     pub stop_token_ids: Vec<u32>,
     pub add_bos_token: bool,
+    pub chat_template: Option<String>,
     special_tokens: Vec<(String, u32)>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
@@ -97,6 +98,11 @@ impl Tokenizer {
             gguf.metadata.get("tokenizer.ggml.add_bos_token"),
             Some(MetadataValue::Bool(true))
         );
+        let chat_template = gguf
+            .metadata
+            .get("tokenizer.chat_template")
+            .and_then(MetadataValue::as_str)
+            .map(ToString::to_string);
 
         let mut stop_token_ids = Vec::new();
         if let Some(eos) = eos_token_id {
@@ -128,6 +134,7 @@ impl Tokenizer {
             eos_token_id,
             stop_token_ids,
             add_bos_token,
+            chat_template,
             special_tokens,
             byte_to_char,
             char_to_byte,
@@ -170,7 +177,13 @@ impl Tokenizer {
             }
 
             let span = &rest[..next_special];
-            self.encode_plain_span(span, &mut out);
+            if self.is_gpt2 {
+                for chunk in pre_tokenize_gpt(span) {
+                    self.encode_plain_span(chunk, &mut out);
+                }
+            } else {
+                self.encode_plain_span(span, &mut out);
+            }
             rest = &rest[next_special..];
         }
 
@@ -316,4 +329,179 @@ fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
     }
 
     (byte_to_char, char_to_byte)
+}
+
+/// Pure-Rust GPT-4o / Llama-3 / GPT-2 Unicode pre-tokenizer.
+///
+/// Splits text into non-overlapping word, number (1..=3 digits), punctuation, and
+/// whitespace/newline chunks so BPE merges never cross token-class boundaries.
+fn pre_tokenize_gpt(text: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let mut chars = rest.char_indices();
+        let Some((_, c0)) = chars.next() else {
+            break;
+        };
+        let c1_pair = chars.next();
+
+        // 1. Word: [^\r\n\p{L}\p{N}]? + letters + optional English contraction
+        let starts_word_direct = c0.is_alphabetic();
+        let starts_word_with_prefix = !starts_word_direct
+            && !c0.is_numeric()
+            && !matches!(c0, '\r' | '\n')
+            && c1_pair.is_some_and(|(_, c1)| c1.is_alphabetic());
+
+        if starts_word_direct || starts_word_with_prefix {
+            let mut end = if starts_word_with_prefix {
+                c1_pair
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .unwrap_or(c0.len_utf8())
+            } else {
+                c0.len_utf8()
+            };
+            let first_letter = if starts_word_with_prefix {
+                c1_pair.map(|(_, c)| c).unwrap_or(c0)
+            } else {
+                c0
+            };
+            let mut seen_lower = first_letter.is_lowercase();
+
+            for (idx, c) in rest[end..].char_indices() {
+                if !c.is_alphabetic() {
+                    break;
+                }
+                if seen_lower && c.is_uppercase() {
+                    break;
+                }
+                if c.is_lowercase() {
+                    seen_lower = true;
+                }
+                end += c.len_utf8();
+                let _ = idx;
+            }
+
+            // Optional English contraction ('s, 't, 're, 've, 'm, 'll, 'd)
+            let tail = &rest[end..];
+            if let Some(contr_len) = match_contraction(tail) {
+                end += contr_len;
+            }
+
+            chunks.push(&rest[..end]);
+            i += end;
+            continue;
+        }
+
+        // 2. Numbers: \p{N}{1,3}
+        if c0.is_numeric() {
+            let mut end = c0.len_utf8();
+            for (_, c) in rest[end..].char_indices().take(2) {
+                if !c.is_numeric() {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            chunks.push(&rest[..end]);
+            i += end;
+            continue;
+        }
+
+        // 3. Punctuation:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        let is_punct = |c: char| !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric();
+        let starts_punct_with_space = c0 == ' ' && c1_pair.is_some_and(|(_, c1)| is_punct(c1));
+        if is_punct(c0) || starts_punct_with_space {
+            let mut end = if starts_punct_with_space {
+                c1_pair
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .unwrap_or(c0.len_utf8())
+            } else {
+                c0.len_utf8()
+            };
+            for (_, c) in rest[end..].char_indices() {
+                if !is_punct(c) {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            for (_, c) in rest[end..].char_indices() {
+                if !matches!(c, '\r' | '\n' | '/') {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            chunks.push(&rest[..end]);
+            i += end;
+            continue;
+        }
+
+        // 4. Whitespace + newlines: \s*[\r\n]+ | \s+(?!\S) | \s+
+        let mut ws_end = 0usize;
+        let mut last_nl_end = None;
+        for (idx, c) in rest.char_indices() {
+            if !c.is_whitespace() {
+                break;
+            }
+            ws_end = idx + c.len_utf8();
+            if matches!(c, '\r' | '\n') {
+                last_nl_end = Some(ws_end);
+            }
+        }
+        let end = if let Some(nl) = last_nl_end {
+            nl
+        } else if ws_end > 1 && ws_end < rest.len() {
+            // Leave the last whitespace char if followed by non-whitespace (\s+(?!\S)).
+            let last_char_len = rest[..ws_end]
+                .chars()
+                .next_back()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            ws_end - last_char_len
+        } else {
+            ws_end.max(c0.len_utf8())
+        };
+        chunks.push(&rest[..end]);
+        i += end;
+    }
+
+    chunks
+}
+
+fn match_contraction(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    if !bytes.starts_with(b"'") || bytes.len() < 2 {
+        return None;
+    }
+    let b1 = bytes[1].to_ascii_lowercase();
+    if matches!(b1, b's' | b't' | b'm' | b'd') {
+        return Some(2);
+    }
+    if bytes.len() >= 3 {
+        let two = [b1, bytes[2].to_ascii_lowercase()];
+        if matches!(&two, b"re" | b"ve" | b"ll") {
+            return Some(3);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpt4o_pre_tokenizer_splits_words_numbers_and_punct() {
+        assert_eq!(
+            pre_tokenize_gpt("Привет! Кто ты такой?"),
+            vec!["Привет", "!", " Кто", " ты", " такой", "?"]
+        );
+        assert_eq!(
+            pre_tokenize_gpt("120 km in 2 hours, km/h?"),
+            vec![
+                "120", " km", " in", " ", "2", " hours", ",", " km", "/h", "?"
+            ]
+        );
+    }
 }
