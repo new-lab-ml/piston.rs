@@ -1,5 +1,9 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use piston_gguf::GgmlType;
 use piston_hw::SimdCaps;
+use rayon::prelude::*;
 
 use crate::error::KernelError;
 use crate::f16::read_f16_le;
@@ -524,28 +528,44 @@ pub fn mat_vec_mul(
     }
 
     let chunk_rows = rows.div_ceil(workers);
-    std::thread::scope(|s| -> Result<(), KernelError> {
-        let mut handles = Vec::with_capacity(workers);
-        for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
-            let start_row = chunk_idx * chunk_rows;
-            let end_row = start_row + out_chunk.len();
-            let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
-            handles.push(s.spawn(move || -> Result<(), KernelError> {
+    let pool = get_pool(workers)?;
+    pool.install(|| {
+        out.par_chunks_mut(chunk_rows)
+            .enumerate()
+            .try_for_each(|(chunk_idx, out_chunk)| -> Result<(), KernelError> {
+                let start_row = chunk_idx * chunk_rows;
+                let end_row = start_row + out_chunk.len();
+                let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
                 for (local_r, slot) in out_chunk.iter_mut().enumerate() {
                     let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
                     *slot = vec_dot(ty, row, x, simd)?;
                 }
                 Ok(())
-            }));
-        }
-        for h in handles {
-            h.join().map_err(|_| KernelError::DimensionMismatch {
-                expected: rows,
-                actual: 0,
-            })??;
-        }
-        Ok(())
+            })
     })
+}
+
+fn get_pool(threads: usize) -> Result<&'static rayon::ThreadPool, KernelError> {
+    static POOLS: OnceLock<Mutex<HashMap<usize, &'static rayon::ThreadPool>>> = OnceLock::new();
+    let map = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().map_err(|_| KernelError::DimensionMismatch {
+        expected: threads,
+        actual: 0,
+    })?;
+    if let Some(&pool) = guard.get(&threads) {
+        return Ok(pool);
+    }
+    let built = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|idx| format!("piston-worker-{idx}"))
+        .build()
+        .map_err(|_| KernelError::DimensionMismatch {
+            expected: threads,
+            actual: 0,
+        })?;
+    let leaked: &'static rayon::ThreadPool = Box::leak(Box::new(built));
+    guard.insert(threads, leaked);
+    Ok(leaked)
 }
 
 #[cfg(test)]

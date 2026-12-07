@@ -21,6 +21,7 @@ authors = ["new-lab-ml"]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 memmap2 = "0.9"
+rayon = "1.10"
 sysinfo = "0.33"
 thiserror = "2.0"
 
