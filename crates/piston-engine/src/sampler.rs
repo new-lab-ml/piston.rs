@@ -134,19 +134,8 @@ impl Sampler {
             }
         }
 
-        // min-p: drop candidates whose probability is below `min_p * p_max`.
-        // Candidates are sorted descending, so the kept set stays contiguous.
-        if self.cfg.min_p > 0.0 && self.cfg.min_p < 1.0 {
-            let threshold = self.cfg.min_p * self.candidates[0].1;
-            let cutoff = self
-                .candidates
-                .iter()
-                .position(|&(_, p)| p < threshold)
-                .unwrap_or(self.candidates.len())
-                .max(1);
-            self.candidates.truncate(cutoff);
-        }
-
+        // Match llama.cpp's sampler chain order: top-p, then min-p, both on the
+        // unscaled (temperature = 1) distribution.
         if self.cfg.top_p > 0.0 && self.cfg.top_p < 1.0 {
             let mut cumulative = 0.0f32;
             let mut cutoff = self.candidates.len();
@@ -160,12 +149,25 @@ impl Sampler {
             self.candidates.truncate(cutoff);
         }
 
+        // min-p: drop candidates whose probability is below `min_p * p_max`.
+        // Candidates are sorted descending, so the kept set stays contiguous.
+        if self.cfg.min_p > 0.0 && self.cfg.min_p < 1.0 {
+            let threshold = self.cfg.min_p * self.candidates[0].1;
+            let cutoff = self
+                .candidates
+                .iter()
+                .position(|&(_, p)| p < threshold)
+                .unwrap_or(self.candidates.len())
+                .max(1);
+            self.candidates.truncate(cutoff);
+        }
+
         // Apply temperature to the surviving candidates and renormalize so the
         // final draw is proportional to exp(logit / temperature).
         let inv_temp = 1.0 / self.cfg.temperature;
         let mut sum = 0.0f32;
         for (id, p) in &mut self.candidates {
-            *p = ((logits[*id as usize] - max_l) * inv_temp).exp();
+            *p = ((logits[*id] - max_l) * inv_temp).exp();
             sum += *p;
         }
         if sum > 0.0 {
@@ -209,4 +211,83 @@ fn argmax(logits: &[f32]) -> u32 {
         }
     }
     best_idx as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> SamplerConfig {
+        SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            seed: 7,
+        }
+    }
+
+    #[test]
+    fn greedy_ignores_filters() {
+        let mut sampler = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            top_k: 1,
+            min_p: 0.9,
+            ..cfg()
+        });
+        let mut logits = vec![0.5, 2.0, 1.0];
+        for _ in 0..32 {
+            assert_eq!(sampler.sample(&mut logits, &[]), 1);
+        }
+    }
+
+    #[test]
+    fn min_p_drops_improbable_tail() {
+        let mut sampler = Sampler::new(SamplerConfig {
+            min_p: 0.5,
+            ..cfg()
+        });
+        // p(0) ~= 0.9998, p(1) = p(2) ~= 0.0001, so only token 0 survives min_p.
+        let mut logits = vec![10.0, 0.0, 0.0];
+        for _ in 0..256 {
+            assert_eq!(sampler.sample(&mut logits, &[]), 0);
+        }
+    }
+
+    #[test]
+    fn repeat_penalty_is_applied_by_sample() {
+        // Without penalty token 0 wins; with a 2x penalty token 0 drops below token 1.
+        let mut sampler = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 2.0,
+            ..cfg()
+        });
+        let mut logits = vec![2.0, 1.9];
+        assert_eq!(sampler.sample(&mut logits, &[0]), 1);
+    }
+
+    #[test]
+    fn sample_without_penalty_skips_penalty() {
+        let mut sampler = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 2.0,
+            ..cfg()
+        });
+        let mut logits = vec![2.0, 1.9];
+        assert_eq!(sampler.sample_without_penalty(&mut logits), 0);
+    }
+
+    #[test]
+    fn temperature_is_applied_after_top_p() {
+        // With temp 0.01 the top candidate dominates despite a flat original distribution.
+        let mut sampler = Sampler::new(SamplerConfig {
+            temperature: 0.01,
+            ..cfg()
+        });
+        let mut logits = vec![0.0, 0.0, 0.0, 1.0];
+        for _ in 0..128 {
+            assert_eq!(sampler.sample(&mut logits, &[]), 3);
+        }
+    }
 }

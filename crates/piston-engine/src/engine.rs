@@ -320,7 +320,9 @@ impl Engine {
         let summary = gguf.summary();
         let mut hw = HardwareProfile::detect();
         if let Some(t) = threads_override {
-            hw.physical_cores = t.max(1);
+            let t = t.max(1);
+            hw.physical_cores = t;
+            hw.logical_threads = t;
         }
         let plan = plan_placement(&hw, &summary);
         let config = ModelConfig::from_gguf(&gguf)?;

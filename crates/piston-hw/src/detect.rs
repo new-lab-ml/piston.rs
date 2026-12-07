@@ -130,7 +130,17 @@ impl HardwareProfile {
     }
 
     /// Recommended worker thread count for memory-bandwidth-bound CPU inference.
+    ///
+    /// Decode is limited by how many outstanding RAM requests the cores can keep
+    /// in flight, so on SMT CPUs a few sibling threads beyond the physical core
+    /// count improve bandwidth utilization. We use the midpoint between physical
+    /// and logical threads as a safe default (e.g. 6 physical / 12 logical -> 9).
     pub fn recommended_threads(&self) -> usize {
-        self.physical_cores.max(1)
+        let physical = self.physical_cores.max(1);
+        if self.logical_threads > physical {
+            physical + (self.logical_threads - physical).div_ceil(2)
+        } else {
+            physical
+        }
     }
 }

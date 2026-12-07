@@ -199,7 +199,7 @@ mod tests {
         let plan = plan_placement(&hw, &model);
         assert_eq!(plan.mode, PlacementMode::FullRam);
         assert_eq!(plan.disk_streamed_bytes, 0);
-        assert_eq!(plan.recommended_threads, 6);
+        assert_eq!(plan.recommended_threads, 9);
         assert_invariants(&plan, &model);
     }
 
