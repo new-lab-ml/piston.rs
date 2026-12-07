@@ -195,6 +195,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "piston-engine",
  "piston-gguf",
  "piston-hw",
  "piston-i18n",
@@ -205,6 +206,18 @@ name = "piston-cache"
 version = "1.0.0"
 dependencies = [
  "piston-io",
+ "thiserror",
+]
+
+[[package]]
+name = "piston-engine"
+version = "1.0.0"
+dependencies = [
+ "piston-cache",
+ "piston-gguf",
+ "piston-hw",
+ "piston-io",
+ "piston-kernels",
  "thiserror",
 ]
 
