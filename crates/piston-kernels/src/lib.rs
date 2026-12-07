@@ -1,0 +1,14 @@
+//! CPU compute kernels, quantization dequant/vec_dot, and zero-allocation scratch buffers.
+
+pub mod error;
+pub mod f16;
+pub mod ops;
+pub mod quant;
+pub mod scratch;
+
+pub use error::KernelError;
+pub use ops::{
+    attention_gqa, rmsnorm, rope_inplace, softmax_inplace, swiglu_inplace, top_k_softmax_routing,
+};
+pub use quant::{dequantize_row, mat_vec_mul, vec_dot};
+pub use scratch::ScratchBuffer;

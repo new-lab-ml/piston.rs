@@ -6,6 +6,7 @@ members = [
     "crates/piston-hw",
     "crates/piston-io",
     "crates/piston-cache",
+    "crates/piston-kernels",
     "crates/piston-cli",
 ]
 
@@ -27,3 +28,4 @@ piston-gguf = { path = "crates/piston-gguf" }
 piston-hw = { path = "crates/piston-hw" }
 piston-io = { path = "crates/piston-io" }
 piston-cache = { path = "crates/piston-cache" }
+piston-kernels = { path = "crates/piston-kernels" }
