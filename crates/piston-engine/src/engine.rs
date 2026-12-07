@@ -91,15 +91,27 @@ struct LayerWeights {
     ffn: FfnWeights,
 }
 
+/// Progress update emitted while pinning critical weights during [`Engine::load_with_progress`].
+#[derive(Debug, Clone, Copy)]
+pub struct LoadProgress {
+    pub pinned_tensors: usize,
+    pub total_tensors_to_pin: usize,
+    pub pinned_bytes: u64,
+}
+
 /// Statistics returned after completing a generation turn.
 #[derive(Debug, Clone)]
 pub struct GenerationStats {
     pub prompt_tokens: usize,
     pub generated_tokens: usize,
+    pub prompt_eval_ms: f64,
+    pub eval_ms: f64,
+    pub total_ms: f64,
     pub prompt_eval_tok_per_sec: f64,
     pub eval_tok_per_sec: f64,
     pub cache_stats: CacheStats,
     pub source_bytes_read: u64,
+    pub turn_source_bytes_read: u64,
 }
 
 /// Core transformer inference engine with hybrid RAM/Disk weight caching.
@@ -108,6 +120,8 @@ pub struct Engine {
     pub tokenizer: Tokenizer,
     pub hw: HardwareProfile,
     pub plan: PlacementPlan,
+    pub total_tensors: usize,
+    pub pinned_tensors: usize,
     source: Arc<dyn WeightSource>,
     cache: WeightCache,
     tensor_data_offset: u64,
@@ -117,6 +131,8 @@ pub struct Engine {
     layers: Vec<LayerWeights>,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
+    kv_pos: usize,
+    token_history: Vec<u32>,
     scratch: ScratchBuffer,
     fused_qkv_buf: Vec<f32>,
     fused_ffn_buf: Vec<f32>,
@@ -130,8 +146,21 @@ impl Engine {
         path: impl AsRef<Path>,
         threads_override: Option<usize>,
     ) -> Result<Self, EngineError> {
+        Self::load_with_progress(path, threads_override, |_| {})
+    }
+
+    /// Loads a GGUF model and reports weight-pinning progress via `on_progress`.
+    pub fn load_with_progress<F>(
+        path: impl AsRef<Path>,
+        threads_override: Option<usize>,
+        mut on_progress: F,
+    ) -> Result<Self, EngineError>
+    where
+        F: FnMut(LoadProgress),
+    {
         let path = path.as_ref();
         let gguf = Arc::new(GgufFile::open(path)?);
+        let total_tensors = gguf.tensors.len();
         let summary = gguf.summary();
         let mut hw = HardwareProfile::detect();
         if let Some(t) = threads_override {
@@ -254,6 +283,8 @@ impl Engine {
             tokenizer,
             hw,
             plan,
+            total_tensors,
+            pinned_tensors: 0,
             source,
             cache,
             tensor_data_offset: gguf.tensor_data_offset,
@@ -263,66 +294,80 @@ impl Engine {
             layers,
             k_cache,
             v_cache,
+            kv_pos: 0,
+            token_history: Vec::new(),
             scratch,
             fused_qkv_buf: vec![0.0; q_dim + 2 * kv_dim],
             fused_ffn_buf: vec![0.0; ffn_buf_len],
             norm_f32_cache: HashMap::new(),
         };
 
-        engine.pin_critical_weights()?;
+        engine.pin_critical_weights(&mut on_progress)?;
         Ok(engine)
     }
 
-    fn pin_critical_weights(&mut self) -> Result<(), EngineError> {
-        let try_pin = |slot: &TensorSlot| {
-            let _ = self.cache.pin(
-                WeightKey::tensor(slot.index),
-                slot.region,
-                self.source.as_ref(),
-            );
-        };
+    /// Returns the number of tokens currently stored in the KV cache.
+    pub fn context_used(&self) -> usize {
+        self.kv_pos
+    }
 
-        try_pin(&self.token_embd);
+    /// Returns the current cache telemetry snapshot.
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    /// Clears conversation history and resets the KV cache position to zero.
+    pub fn reset_context(&mut self) {
+        self.kv_pos = 0;
+        self.token_history.clear();
+    }
+
+    fn pin_critical_weights<F>(&mut self, on_progress: &mut F) -> Result<(), EngineError>
+    where
+        F: FnMut(LoadProgress),
+    {
+        let mut to_pin: Vec<TensorSlot> = Vec::with_capacity(self.total_tensors);
+        to_pin.push(self.token_embd.clone());
         if self.output.index != self.token_embd.index {
-            try_pin(&self.output);
+            to_pin.push(self.output.clone());
         }
-        try_pin(&self.output_norm);
+        to_pin.push(self.output_norm.clone());
 
         for layer in &self.layers {
-            try_pin(&layer.attn_norm);
-            try_pin(&layer.ffn_norm);
+            to_pin.push(layer.attn_norm.clone());
+            to_pin.push(layer.ffn_norm.clone());
             if let Some(qn) = &layer.q_norm {
-                try_pin(qn);
+                to_pin.push(qn.clone());
             }
             if let Some(kn) = &layer.k_norm {
-                try_pin(kn);
+                to_pin.push(kn.clone());
             }
             if matches!(
                 self.plan.mode,
                 PlacementMode::FullRam | PlacementMode::HybridMoeCache
             ) {
                 match &layer.qkv {
-                    QkvWeights::Fused { qkv } => try_pin(qkv),
+                    QkvWeights::Fused { qkv } => to_pin.push(qkv.clone()),
                     QkvWeights::Split { q, k, v, .. } => {
-                        try_pin(q);
-                        try_pin(k);
-                        try_pin(v);
+                        to_pin.push(q.clone());
+                        to_pin.push(k.clone());
+                        to_pin.push(v.clone());
                     }
                 }
-                try_pin(&layer.attn_output);
+                to_pin.push(layer.attn_output.clone());
             }
             match &layer.ffn {
                 FfnWeights::DenseFused { gate_up, down } => {
                     if self.plan.mode == PlacementMode::FullRam {
-                        try_pin(gate_up);
-                        try_pin(down);
+                        to_pin.push(gate_up.clone());
+                        to_pin.push(down.clone());
                     }
                 }
                 FfnWeights::DenseSplit { gate, up, down } => {
                     if self.plan.mode == PlacementMode::FullRam {
-                        try_pin(gate);
-                        try_pin(up);
-                        try_pin(down);
+                        to_pin.push(gate.clone());
+                        to_pin.push(up.clone());
+                        to_pin.push(down.clone());
                     }
                 }
                 FfnWeights::Moe {
@@ -332,15 +377,37 @@ impl Engine {
                     shared_down,
                     ..
                 } => {
-                    try_pin(router);
+                    to_pin.push(router.clone());
                     if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
-                        try_pin(sg);
-                        try_pin(su);
-                        try_pin(sd);
+                        to_pin.push(sg.clone());
+                        to_pin.push(su.clone());
+                        to_pin.push(sd.clone());
                     }
                 }
             }
         }
+
+        let total_to_pin = to_pin.len();
+        let mut pinned_count = 0usize;
+        for slot in &to_pin {
+            if self
+                .cache
+                .pin(
+                    WeightKey::tensor(slot.index),
+                    slot.region,
+                    self.source.as_ref(),
+                )
+                .is_ok()
+            {
+                pinned_count += 1;
+            }
+            on_progress(LoadProgress {
+                pinned_tensors: pinned_count,
+                total_tensors_to_pin: total_to_pin,
+                pinned_bytes: self.cache.stats().pinned_bytes,
+            });
+        }
+        self.pinned_tensors = pinned_count;
 
         // Pre-decode small 1D norm vectors to f32 once at startup.
         self.preload_norm(&self.output_norm.clone())?;
@@ -814,7 +881,7 @@ impl Engine {
         )?)
     }
 
-    /// Generates up to `max_tokens` from `prompt`, streaming decoded text chunks via `on_chunk`.
+    /// Generates up to `max_tokens` from `prompt`, preserving KV cache and history across turns.
     pub fn generate<F>(
         &mut self,
         prompt: &str,
@@ -825,56 +892,79 @@ impl Engine {
     where
         F: FnMut(&str),
     {
-        let prompt_tokens = self.tokenizer.encode(prompt, self.tokenizer.add_bos_token);
+        let add_bos = self.kv_pos == 0 && self.tokenizer.add_bos_token;
+        let prompt_tokens = self.tokenizer.encode(prompt, add_bos);
         if prompt_tokens.is_empty() {
             return Err(EngineError::InvalidConfig("empty prompt".into()));
         }
 
         let max_ctx = self.plan.working_context_tokens as usize;
+        if self.kv_pos >= max_ctx {
+            return Err(EngineError::InvalidConfig(format!(
+                "context window full ({max_ctx} tokens)"
+            )));
+        }
+
+        let turn_start = Instant::now();
+        let bytes_before = self.source.bytes_read();
         let eval_start = Instant::now();
-        let mut pos = 0usize;
+        let mut pos = self.kv_pos;
+        let mut eval_count = 0usize;
         for &tok in &prompt_tokens {
             if pos >= max_ctx {
                 break;
             }
             self.forward_token(tok, pos)?;
+            self.token_history.push(tok);
             pos += 1;
+            eval_count += 1;
         }
         let prompt_elapsed = eval_start.elapsed().as_secs_f64().max(1e-6);
-        let prompt_eval_tok_per_sec = prompt_tokens.len() as f64 / prompt_elapsed;
+        let prompt_eval_tok_per_sec = eval_count as f64 / prompt_elapsed;
 
         let mut sampler = Sampler::new(sampler_cfg);
-        let mut history = prompt_tokens.clone();
         let mut generated_tokens = 0usize;
 
         let gen_start = Instant::now();
-        let mut next_tok = sampler.sample(&mut self.scratch.logits, &history);
+        let mut next_tok = sampler.sample(&mut self.scratch.logits, &self.token_history);
         while generated_tokens < max_tokens && pos < max_ctx {
             if self.tokenizer.is_stop_token(next_tok) {
+                if pos < max_ctx {
+                    self.forward_token(next_tok, pos)?;
+                    self.token_history.push(next_tok);
+                    pos += 1;
+                }
                 break;
             }
             let piece = self.tokenizer.decode(&[next_tok]);
             if !piece.is_empty() {
                 on_chunk(&piece);
             }
-            history.push(next_tok);
+            self.token_history.push(next_tok);
             generated_tokens += 1;
 
             self.forward_token(next_tok, pos)?;
             pos += 1;
-            next_tok = sampler.sample(&mut self.scratch.logits, &history);
+            next_tok = sampler.sample(&mut self.scratch.logits, &self.token_history);
         }
+        self.kv_pos = pos;
 
         let gen_elapsed = gen_start.elapsed().as_secs_f64().max(1e-6);
         let eval_tok_per_sec = generated_tokens as f64 / gen_elapsed;
+        let total_ms = turn_start.elapsed().as_secs_f64() * 1000.0;
+        let source_bytes_read = self.source.bytes_read();
 
         Ok(GenerationStats {
-            prompt_tokens: prompt_tokens.len(),
+            prompt_tokens: eval_count,
             generated_tokens,
+            prompt_eval_ms: prompt_elapsed * 1000.0,
+            eval_ms: gen_elapsed * 1000.0,
+            total_ms,
             prompt_eval_tok_per_sec,
             eval_tok_per_sec,
             cache_stats: self.cache.stats(),
-            source_bytes_read: self.source.bytes_read(),
+            source_bytes_read,
+            turn_source_bytes_read: source_bytes_read.saturating_sub(bytes_before),
         })
     }
 }

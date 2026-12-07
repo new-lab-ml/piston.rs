@@ -7,7 +7,7 @@ pub mod sampler;
 pub mod tokenizer;
 
 pub use config::ModelConfig;
-pub use engine::{Engine, GenerationStats};
+pub use engine::{Engine, GenerationStats, LoadProgress};
 pub use error::EngineError;
 pub use sampler::{Sampler, SamplerConfig};
 pub use tokenizer::Tokenizer;
