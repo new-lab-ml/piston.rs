@@ -540,9 +540,8 @@ pub fn mat_vec_mul(
     let chunk_rows = rows.div_ceil(workers);
     let pool = get_pool(workers)?;
     pool.install(|| {
-        out.par_chunks_mut(chunk_rows)
-            .enumerate()
-            .try_for_each(|(chunk_idx, out_chunk)| -> Result<(), KernelError> {
+        out.par_chunks_mut(chunk_rows).enumerate().try_for_each(
+            |(chunk_idx, out_chunk)| -> Result<(), KernelError> {
                 let start_row = chunk_idx * chunk_rows;
                 let end_row = start_row + out_chunk.len();
                 let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
@@ -551,7 +550,8 @@ pub fn mat_vec_mul(
                     *slot = vec_dot(ty, row, x, simd)?;
                 }
                 Ok(())
-            })
+            },
+        )
     })
 }
 
