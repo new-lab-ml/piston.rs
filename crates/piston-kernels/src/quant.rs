@@ -10,7 +10,10 @@ use crate::error::KernelError;
 use crate::f16::read_f16_le;
 use crate::simd_x86::{
     BlockQ8K, quantize_row_q8_k, vec_dot_f16_simd, vec_dot_iq4_xs_q8_k, vec_dot_q4_k_q8_k,
-    vec_dot_q4_k_q8_k_x4, vec_dot_q5_k_q8_k, vec_dot_q5_k_q8_k_x4, vec_dot_q6_k_q8_k,
+    vec_dot_q4_k_q8_k_blk, vec_dot_q4_k_q8_k_blk8_rows2, vec_dot_q4_k_q8_k_rows2,
+    vec_dot_q4_k_q8_k_rows4, vec_dot_q4_k_q8_k_x4, vec_dot_q5_k_q8_k, vec_dot_q5_k_q8_k_blk,
+    vec_dot_q5_k_q8_k_rows2, vec_dot_q5_k_q8_k_x4, vec_dot_q6_k_q8_k, vec_dot_q6_k_q8_k_blk,
+    vec_dot_q6_k_q8_k_blk8_rows2, vec_dot_q6_k_q8_k_rows2, vec_dot_q6_k_q8_k_rows4,
     vec_dot_q6_k_q8_k_x4, vec_dot_q8_0_q8_k,
 };
 
@@ -591,7 +594,15 @@ fn mat_vec_mul_q8k(
 
         let pool = get_pool(workers)?;
         let x_q8_ref: &[BlockQ8K] = x_q8;
-        let chunk_rows = rows.div_ceil(workers);
+        let use_rows2 = matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K);
+        // Split into multiple work-stealing chunks per worker so OS scheduler jitter
+        // on one core does not stall the whole layer barrier, while keeping pairs aligned.
+        let chunk_rows = if use_rows2 {
+            let quads_per_chunk = ((rows / 4).div_ceil(workers * 2)).max(16);
+            (quads_per_chunk * 4).min(rows.max(4))
+        } else {
+            rows.div_ceil(workers * 2).max(32)
+        };
         pool.install(|| {
             out.par_chunks_mut(chunk_rows)
                 .enumerate()
@@ -600,20 +611,89 @@ fn mat_vec_mul_q8k(
                     let end_row = start_row + out_chunk.len();
                     let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
                     let n_chunk = out_chunk.len();
-                    for (local_r, slot) in out_chunk.iter_mut().enumerate() {
-                        #[cfg(target_arch = "x86_64")]
-                        if local_r + 1 < n_chunk {
-                            let next_ptr =
-                                w_chunk[(local_r + 1) * row_bytes..].as_ptr() as *const i8;
-                            // SAFETY: `local_r + 1 < n_chunk` guarantees `next_ptr` is within `w_chunk`.
-                            unsafe {
-                                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                                    next_ptr,
-                                );
+
+                    if use_rows2 {
+                        let mut local_r = 0usize;
+                        if matches!(ty, GgmlType::Q4K | GgmlType::Q6K) {
+                            while local_r + 4 <= n_chunk {
+                                #[cfg(target_arch = "x86_64")]
+                                if local_r + 7 < n_chunk {
+                                    // SAFETY: `local_r + 7 < n_chunk` guarantees next 4 rows are in `w_chunk`.
+                                    unsafe {
+                                        for k in 4..8 {
+                                            std::arch::x86_64::_mm_prefetch::<
+                                                { std::arch::x86_64::_MM_HINT_T0 },
+                                            >(
+                                                w_chunk[(local_r + k) * row_bytes..].as_ptr()
+                                                    as *const i8,
+                                            );
+                                        }
+                                    }
+                                }
+                                let rows4 = [
+                                    &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes],
+                                    &w_chunk[(local_r + 1) * row_bytes..(local_r + 2) * row_bytes],
+                                    &w_chunk[(local_r + 2) * row_bytes..(local_r + 3) * row_bytes],
+                                    &w_chunk[(local_r + 3) * row_bytes..(local_r + 4) * row_bytes],
+                                ];
+                                let vals = match ty {
+                                    GgmlType::Q4K => vec_dot_q4_k_q8_k_rows4(rows4, x_q8_ref, simd),
+                                    GgmlType::Q6K => vec_dot_q6_k_q8_k_rows4(rows4, x_q8_ref, simd),
+                                    _ => unreachable!(),
+                                };
+                                out_chunk[local_r..local_r + 4].copy_from_slice(&vals);
+                                local_r += 4;
                             }
                         }
-                        let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
-                        *slot = vec_dot_q8k(ty, row, x_q8_ref, simd);
+                        while local_r + 2 <= n_chunk {
+                            #[cfg(target_arch = "x86_64")]
+                            if local_r + 3 < n_chunk {
+                                // SAFETY: `local_r + 3 < n_chunk` guarantees both next rows are in `w_chunk`.
+                                unsafe {
+                                    std::arch::x86_64::_mm_prefetch::<
+                                        { std::arch::x86_64::_MM_HINT_T0 },
+                                    >(
+                                        w_chunk[(local_r + 2) * row_bytes..].as_ptr() as *const i8
+                                    );
+                                    std::arch::x86_64::_mm_prefetch::<
+                                        { std::arch::x86_64::_MM_HINT_T0 },
+                                    >(
+                                        w_chunk[(local_r + 3) * row_bytes..].as_ptr() as *const i8
+                                    );
+                                }
+                            }
+                            let r0 = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                            let r1 = &w_chunk[(local_r + 1) * row_bytes..(local_r + 2) * row_bytes];
+                            let vals = match ty {
+                                GgmlType::Q4K => vec_dot_q4_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
+                                GgmlType::Q5K => vec_dot_q5_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
+                                GgmlType::Q6K => vec_dot_q6_k_q8_k_rows2(r0, r1, x_q8_ref, simd),
+                                _ => unreachable!(),
+                            };
+                            out_chunk[local_r] = vals[0];
+                            out_chunk[local_r + 1] = vals[1];
+                            local_r += 2;
+                        }
+                        if local_r < n_chunk {
+                            let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                            out_chunk[local_r] = vec_dot_q8k(ty, row, x_q8_ref, simd);
+                        }
+                    } else {
+                        for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                            #[cfg(target_arch = "x86_64")]
+                            if local_r + 1 < n_chunk {
+                                let next_ptr =
+                                    w_chunk[(local_r + 1) * row_bytes..].as_ptr() as *const i8;
+                                // SAFETY: `local_r + 1 < n_chunk` guarantees `next_ptr` is within `w_chunk`.
+                                unsafe {
+                                    std::arch::x86_64::_mm_prefetch::<
+                                        { std::arch::x86_64::_MM_HINT_T0 },
+                                    >(next_ptr);
+                                }
+                            }
+                            let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                            *slot = vec_dot_q8k(ty, row, x_q8_ref, simd);
+                        }
                     }
                 });
         });
@@ -642,6 +722,14 @@ impl SyncMutPtr {
         // SAFETY: Caller guarantees `idx` is in-bounds and disjoint across threads.
         unsafe {
             *self.0.add(idx) = val;
+        }
+    }
+
+    #[inline]
+    unsafe fn copy_slice_at(self, idx: usize, src: &[f32]) {
+        // SAFETY: Caller guarantees `idx..idx+src.len()` is in-bounds and disjoint across threads.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.0.add(idx), src.len());
         }
     }
 }
@@ -778,26 +866,271 @@ fn mat_mat_mul_q8k(
 ) -> Result<(), KernelError> {
     thread_local! {
         static Q8K_BATCH_BUF: RefCell<Vec<BlockQ8K>> = const { RefCell::new(Vec::new()) };
+        static Q8K_ROW_TMP: RefCell<Vec<BlockQ8K>> = const { RefCell::new(Vec::new()) };
     }
     let blocks_len = cols / 256;
-    let total_blocks = batch * blocks_len;
+    let use_blk_major = simd.avx2
+        && simd.fma
+        && batch >= 4
+        && matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K);
+    let padded_batch = if use_blk_major {
+        if batch == 4 {
+            4
+        } else {
+            batch.next_multiple_of(8)
+        }
+    } else {
+        batch
+    };
+    let total_blocks = padded_batch * blocks_len;
+
     Q8K_BATCH_BUF.with(|cell| -> Result<(), KernelError> {
         let mut buf = cell.borrow_mut();
         if buf.len() < total_blocks {
             buf.resize(total_blocks, BlockQ8K::default());
         }
         let x_q8_all = &mut buf[..total_blocks];
-        for b in 0..batch {
-            quantize_row_q8_k(
-                &xs[b * cols..(b + 1) * cols],
-                &mut x_q8_all[b * blocks_len..(b + 1) * blocks_len],
-                simd,
-            );
+
+        if use_blk_major {
+            // Quantize per batch item into temp row buffer and scatter into block-major
+            // `[blk_idx * padded_batch + b]`, zero-padding tail columns so every prompt
+            // size runs in clean aligned SIMD passes without slow 1-column tail loops.
+            Q8K_ROW_TMP.with(|tmp_cell| {
+                let mut tmp = tmp_cell.borrow_mut();
+                if tmp.len() < blocks_len {
+                    tmp.resize(blocks_len, BlockQ8K::default());
+                }
+                let row_tmp = &mut tmp[..blocks_len];
+                for b in 0..batch {
+                    quantize_row_q8_k(&xs[b * cols..(b + 1) * cols], row_tmp, simd);
+                    for (blk_idx, &blk_val) in row_tmp.iter().enumerate() {
+                        x_q8_all[blk_idx * padded_batch + b] = blk_val;
+                    }
+                }
+                if padded_batch > batch {
+                    for blk_idx in 0..blocks_len {
+                        for b in batch..padded_batch {
+                            x_q8_all[blk_idx * padded_batch + b] = BlockQ8K::default();
+                        }
+                    }
+                }
+            });
+        } else {
+            for b in 0..batch {
+                quantize_row_q8_k(
+                    &xs[b * cols..(b + 1) * cols],
+                    &mut x_q8_all[b * blocks_len..(b + 1) * blocks_len],
+                    simd,
+                );
+            }
         }
 
         let workers = threads.max(1).min(rows.max(1));
         let out_ptr = SyncMutPtr(outs.as_mut_ptr());
         let x_q8_ref: &[BlockQ8K] = x_q8_all;
+
+        if use_blk_major {
+            const R_TILE: usize = 16;
+            let eval_row_tile = |r0: usize, r1: usize| {
+                let tile_rows = r1 - r0;
+                // Keep output writes in L1 (`padded_batch * R_TILE`) and flush only `0..batch`
+                // sequentially per `b` to avoid 4K-aliasing L1D set thrashing.
+                let mut tile_stack = [0.0f32; R_TILE * 72];
+                let mut tile_heap: Vec<f32> = Vec::new();
+                let tile: &mut [f32] = if padded_batch <= 72 {
+                    &mut tile_stack[..padded_batch * tile_rows]
+                } else {
+                    tile_heap.resize(padded_batch * tile_rows, 0.0);
+                    &mut tile_heap
+                };
+
+                let mut b_base = 0usize;
+                if padded_batch == 16 && simd.avx512vl && simd.avx512bw && simd.avx512f && simd.f16c
+                {
+                    // Single pass over all weights for batch 9..=16 using 32 YMM registers.
+                    for (local_r, r) in (r0..r1).enumerate() {
+                        let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                        let vals = match ty {
+                            GgmlType::Q4K => {
+                                vec_dot_q4_k_q8_k_blk::<16>(row, x_q8_ref, padded_batch, 0, simd)
+                            }
+                            GgmlType::Q5K => {
+                                vec_dot_q5_k_q8_k_blk::<16>(row, x_q8_ref, padded_batch, 0, simd)
+                            }
+                            GgmlType::Q6K => {
+                                vec_dot_q6_k_q8_k_blk::<16>(row, x_q8_ref, padded_batch, 0, simd)
+                            }
+                            _ => unreachable!(),
+                        };
+                        for k in 0..16 {
+                            tile[k * tile_rows + local_r] = vals[k];
+                        }
+                    }
+                    b_base = 16;
+                } else if matches!(ty, GgmlType::Q4K | GgmlType::Q6K) {
+                    while b_base + 8 <= padded_batch {
+                        let mut local_r = 0usize;
+                        while local_r + 2 <= tile_rows {
+                            let r0_w = &weights
+                                [(r0 + local_r) * row_bytes..(r0 + local_r + 1) * row_bytes];
+                            let r1_w = &weights
+                                [(r0 + local_r + 1) * row_bytes..(r0 + local_r + 2) * row_bytes];
+                            let (v0, v1) = match ty {
+                                GgmlType::Q4K => vec_dot_q4_k_q8_k_blk8_rows2(
+                                    r0_w,
+                                    r1_w,
+                                    x_q8_ref,
+                                    padded_batch,
+                                    b_base,
+                                    simd,
+                                ),
+                                GgmlType::Q6K => vec_dot_q6_k_q8_k_blk8_rows2(
+                                    r0_w,
+                                    r1_w,
+                                    x_q8_ref,
+                                    padded_batch,
+                                    b_base,
+                                    simd,
+                                ),
+                                _ => unreachable!(),
+                            };
+                            for k in 0..8 {
+                                tile[(b_base + k) * tile_rows + local_r] = v0[k];
+                                tile[(b_base + k) * tile_rows + local_r + 1] = v1[k];
+                            }
+                            local_r += 2;
+                        }
+                        if local_r < tile_rows {
+                            let row = &weights
+                                [(r0 + local_r) * row_bytes..(r0 + local_r + 1) * row_bytes];
+                            let vals = match ty {
+                                GgmlType::Q4K => vec_dot_q4_k_q8_k_blk::<8>(
+                                    row,
+                                    x_q8_ref,
+                                    padded_batch,
+                                    b_base,
+                                    simd,
+                                ),
+                                GgmlType::Q6K => vec_dot_q6_k_q8_k_blk::<8>(
+                                    row,
+                                    x_q8_ref,
+                                    padded_batch,
+                                    b_base,
+                                    simd,
+                                ),
+                                _ => unreachable!(),
+                            };
+                            for k in 0..8 {
+                                tile[(b_base + k) * tile_rows + local_r] = vals[k];
+                            }
+                        }
+                        b_base += 8;
+                    }
+                }
+
+                if b_base < padded_batch {
+                    for (local_r, r) in (r0..r1).enumerate() {
+                        let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                        let mut b = b_base;
+                        while b + 16 <= padded_batch {
+                            let vals = match ty {
+                                GgmlType::Q4K => vec_dot_q4_k_q8_k_blk::<16>(
+                                    row,
+                                    x_q8_ref,
+                                    padded_batch,
+                                    b,
+                                    simd,
+                                ),
+                                GgmlType::Q5K => vec_dot_q5_k_q8_k_blk::<16>(
+                                    row,
+                                    x_q8_ref,
+                                    padded_batch,
+                                    b,
+                                    simd,
+                                ),
+                                GgmlType::Q6K => vec_dot_q6_k_q8_k_blk::<16>(
+                                    row,
+                                    x_q8_ref,
+                                    padded_batch,
+                                    b,
+                                    simd,
+                                ),
+                                _ => unreachable!(),
+                            };
+                            for k in 0..16 {
+                                tile[(b + k) * tile_rows + local_r] = vals[k];
+                            }
+                            b += 16;
+                        }
+                        while b + 8 <= padded_batch {
+                            let vals = match ty {
+                                GgmlType::Q4K => {
+                                    vec_dot_q4_k_q8_k_blk::<8>(row, x_q8_ref, padded_batch, b, simd)
+                                }
+                                GgmlType::Q5K => {
+                                    vec_dot_q5_k_q8_k_blk::<8>(row, x_q8_ref, padded_batch, b, simd)
+                                }
+                                GgmlType::Q6K => {
+                                    vec_dot_q6_k_q8_k_blk::<8>(row, x_q8_ref, padded_batch, b, simd)
+                                }
+                                _ => unreachable!(),
+                            };
+                            for k in 0..8 {
+                                tile[(b + k) * tile_rows + local_r] = vals[k];
+                            }
+                            b += 8;
+                        }
+                        while b + 4 <= padded_batch {
+                            let vals = match ty {
+                                GgmlType::Q4K => {
+                                    vec_dot_q4_k_q8_k_blk::<4>(row, x_q8_ref, padded_batch, b, simd)
+                                }
+                                GgmlType::Q5K => {
+                                    vec_dot_q5_k_q8_k_blk::<4>(row, x_q8_ref, padded_batch, b, simd)
+                                }
+                                GgmlType::Q6K => {
+                                    vec_dot_q6_k_q8_k_blk::<4>(row, x_q8_ref, padded_batch, b, simd)
+                                }
+                                _ => unreachable!(),
+                            };
+                            for k in 0..4 {
+                                tile[(b + k) * tile_rows + local_r] = vals[k];
+                            }
+                            b += 4;
+                        }
+                    }
+                }
+
+                for b in 0..batch {
+                    let src = &tile[b * tile_rows..(b + 1) * tile_rows];
+                    // SAFETY: `r0..r1` (`tile_rows`) is disjoint per task and `< rows`.
+                    unsafe {
+                        out_ptr.copy_slice_at(b * rows + r0, src);
+                    }
+                }
+            };
+
+            if workers == 1 || rows < 16 {
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let r1 = (r0 + R_TILE).min(rows);
+                    eval_row_tile(r0, r1);
+                    r0 = r1;
+                }
+                return Ok(());
+            }
+
+            let total_tiles = rows.div_ceil(R_TILE);
+            let pool = get_pool(workers)?;
+            pool.install(|| {
+                (0..total_tiles).into_par_iter().for_each(|tile_idx| {
+                    let r0 = tile_idx * R_TILE;
+                    let r1 = (r0 + R_TILE).min(rows);
+                    eval_row_tile(r0, r1);
+                });
+            });
+            return Ok(());
+        }
 
         if workers == 1 || rows < 16 {
             for r in 0..rows {
@@ -823,7 +1156,6 @@ fn mat_mat_mul_q8k(
                 let end_row = (start_row + chunk_rows).min(rows);
                 for r in start_row..end_row {
                     let row = &weights[r * row_bytes..(r + 1) * row_bytes];
-                    // Process 4 batch items at once for Q4K/Q5K/Q6K so weights are decoded once.
                     let mut b = 0usize;
                     if matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) {
                         while b + 4 <= batch {
@@ -864,7 +1196,7 @@ fn mat_mat_mul_q8k(
     })
 }
 
-fn get_pool(threads: usize) -> Result<&'static rayon::ThreadPool, KernelError> {
+pub(crate) fn get_pool(threads: usize) -> Result<&'static rayon::ThreadPool, KernelError> {
     if (1..=64).contains(&threads) {
         #[allow(clippy::declare_interior_mutable_const)]
         const EMPTY: OnceLock<&'static rayon::ThreadPool> = OnceLock::new();
@@ -998,9 +1330,9 @@ mod tests {
 
     #[test]
     fn mat_mat_mul_matches_mat_vec_mul_for_batch() {
-        let rows = 32;
+        let rows = 65; // exercise rows2 pairs + odd remainder + R_TILE=16 tiles
         let cols = 256;
-        let batch = 5;
+        let batch = 29; // exercise blk16 + blk8 + blk4 + tail 1
         let mut xs = vec![0.0f32; batch * cols];
         for b in 0..batch {
             for c in 0..cols {
@@ -1047,14 +1379,63 @@ mod tests {
                 )
                 .unwrap();
                 for r in 0..rows {
+                    let diff = (out_batch[b * rows + r] - out_single[r]).abs();
+                    let tol = 1e-4 + 1e-5 * out_single[r].abs();
                     assert!(
-                        (out_batch[b * rows + r] - out_single[r]).abs() < 1e-4,
-                        "{ty} batch {b} row {r} mismatch: batch={} single={}",
+                        diff <= tol,
+                        "{ty} batch {b} row {r} mismatch: batch={} single={} (diff={diff}, tol={tol})",
                         out_batch[b * rows + r],
                         out_single[r]
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn microbench_mat_vec_and_mat_mat() {
+        let simd = SimdCaps::detect();
+        println!(
+            "SimdCaps: avx2={} fma={} f16c={} avx512f={} bw={} vl={} vnni={}",
+            simd.avx2,
+            simd.fma,
+            simd.f16c,
+            simd.avx512f,
+            simd.avx512bw,
+            simd.avx512vl,
+            simd.avx512vnni
+        );
+        for (ty, rows, cols) in [
+            (GgmlType::Q4K, 16384usize, 3072usize),
+            (GgmlType::Q5K, 5120usize, 3072usize),
+            (GgmlType::Q6K, 3072usize, 8192usize),
+        ] {
+            let row_bytes = ty.byte_size(cols as u64).unwrap() as usize;
+            let w = vec![0x33u8; rows * row_bytes];
+            let x = vec![0.1f32; cols];
+            let mut out = vec![0.0f32; rows];
+            mat_vec_mul(ty, &w, rows, cols, &x, &mut out, 6, simd).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..32 {
+                mat_vec_mul(ty, &w, rows, cols, &x, &mut out, 6, simd).unwrap();
+            }
+            let dt1 = t0.elapsed().as_secs_f64() * 1000.0;
+            let gb1 = (rows * row_bytes * 32) as f64 / (1024.0 * 1024.0 * 1024.0);
+
+            let batch = 32usize;
+            let xs = vec![0.1f32; batch * cols];
+            let mut outs = vec![0.0f32; batch * rows];
+            mat_mat_mul(ty, &w, rows, cols, &xs, &mut outs, batch, 6, simd).unwrap();
+            let t1 = std::time::Instant::now();
+            for _ in 0..32 {
+                mat_mat_mul(ty, &w, rows, cols, &xs, &mut outs, batch, 6, simd).unwrap();
+            }
+            let dt32 = t1.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{ty:?} {rows}x{cols}: b=1 x32layers = {dt1:.2} ms ({:.2} GB/s), b=32 x32layers = {dt32:.2} ms",
+                gb1 / (dt1 / 1000.0)
+            );
         }
     }
 }

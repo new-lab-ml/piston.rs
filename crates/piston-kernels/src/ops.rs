@@ -1,4 +1,7 @@
+use rayon::prelude::*;
+
 use crate::error::KernelError;
+use crate::quant::get_pool;
 
 /// Computes RMS normalization: `out[i] = (x[i] / rms) * weight[i]`.
 pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<(), KernelError> {
@@ -59,6 +62,82 @@ unsafe fn rmsnorm_avx2(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
     for i in (chunks * 8)..x.len() {
         out[i] = weight[i] * (inv_rms * x[i]);
     }
+}
+
+/// Element-wise `dst[i] += src[i]`.
+pub fn add_inplace(dst: &mut [f32], src: &[f32]) {
+    let n = dst.len().min(src.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime CPUID check guarantees AVX2 and `n <= dst.len().min(src.len())`.
+        unsafe { add_inplace_avx2(dst.as_mut_ptr(), src.as_ptr(), n) };
+        return;
+    }
+    for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
+        *d += s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_inplace_avx2(dst: *mut f32, src: *const f32, n: usize) {
+    use std::arch::x86_64::*;
+    let chunks = n / 8;
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= n`.
+        unsafe {
+            let dv = _mm256_loadu_ps(dst.add(i * 8));
+            let sv = _mm256_loadu_ps(src.add(i * 8));
+            _mm256_storeu_ps(dst.add(i * 8), _mm256_add_ps(dv, sv));
+        }
+    }
+    for i in (chunks * 8)..n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *dst.add(i) += *src.add(i);
+        }
+    }
+}
+
+/// Batched RMS normalization across `batch` contiguous vectors of length `dim`.
+pub fn rmsnorm_batch(
+    out: &mut [f32],
+    x: &[f32],
+    weight: &[f32],
+    dim: usize,
+    batch: usize,
+    eps: f32,
+    threads: usize,
+) -> Result<(), KernelError> {
+    if batch == 0 || dim == 0 {
+        return Ok(());
+    }
+    let expected = batch * dim;
+    if out.len() < expected || x.len() < expected || weight.len() != dim {
+        return Err(KernelError::DimensionMismatch {
+            expected,
+            actual: out.len().min(x.len()),
+        });
+    }
+    let workers = threads.max(1).min(batch);
+    if workers == 1 || batch < 4 {
+        for b in 0..batch {
+            rmsnorm(
+                &mut out[b * dim..(b + 1) * dim],
+                &x[b * dim..(b + 1) * dim],
+                weight,
+                eps,
+            )?;
+        }
+        return Ok(());
+    }
+    let pool = get_pool(workers)?;
+    pool.install(|| {
+        out[..expected]
+            .par_chunks_mut(dim)
+            .enumerate()
+            .try_for_each(|(b, out_row)| rmsnorm(out_row, &x[b * dim..(b + 1) * dim], weight, eps))
+    })
 }
 
 /// Applies Rotary Position Embedding (RoPE) in-place across `num_heads` heads of `head_dim`.
@@ -175,19 +254,75 @@ pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) -> Result<(), KernelError> {
             actual: up.len(),
         });
     }
+    let n = gate.len();
     #[cfg(target_arch = "x86_64")]
-    if gate.len() >= 16
+    if n >= 16
         && std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("fma")
     {
-        // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
-        unsafe { swiglu_avx2(gate, up) };
+        // SAFETY: Runtime CPUID check guarantees AVX2 and FMA; `n == gate.len() == up.len()`.
+        unsafe { swiglu_ptrs_avx2(gate.as_mut_ptr(), gate.as_ptr(), up.as_ptr(), n) };
         return Ok(());
     }
     for (g, &u) in gate.iter_mut().zip(up.iter()) {
         let sig = 1.0 / (1.0 + (-*g).exp());
         *g = (*g * sig) * u;
     }
+    Ok(())
+}
+
+/// Computes SwiGLU directly from packed `[gate, up]` rows of length `2 * ffn_dim`
+/// into `out[b * ffn_dim .. (b + 1) * ffn_dim]`, parallelized across `batch`.
+pub fn swiglu_batch_fused(
+    out: &mut [f32],
+    fused_gate_up: &[f32],
+    ffn_dim: usize,
+    batch: usize,
+    threads: usize,
+) -> Result<(), KernelError> {
+    if batch == 0 || ffn_dim == 0 {
+        return Ok(());
+    }
+    if out.len() < batch * ffn_dim || fused_gate_up.len() < batch * 2 * ffn_dim {
+        return Err(KernelError::DimensionMismatch {
+            expected: batch * ffn_dim,
+            actual: out.len().min(fused_gate_up.len() / 2),
+        });
+    }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = ffn_dim >= 16
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma");
+    let eval_row = |b: usize, dst: &mut [f32]| {
+        let src = &fused_gate_up[b * 2 * ffn_dim..(b + 1) * 2 * ffn_dim];
+        let gate = &src[..ffn_dim];
+        let up = &src[ffn_dim..2 * ffn_dim];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: Runtime CPUID check guarantees AVX2 and FMA; all slices have `ffn_dim` len.
+            unsafe { swiglu_ptrs_avx2(dst.as_mut_ptr(), gate.as_ptr(), up.as_ptr(), ffn_dim) };
+            return;
+        }
+        for ((d, &g), &u) in dst.iter_mut().zip(gate.iter()).zip(up.iter()) {
+            let sig = 1.0 / (1.0 + (-g).exp());
+            *d = (g * sig) * u;
+        }
+    };
+
+    let workers = threads.max(1).min(batch);
+    if workers == 1 || batch < 4 {
+        for b in 0..batch {
+            eval_row(b, &mut out[b * ffn_dim..(b + 1) * ffn_dim]);
+        }
+        return Ok(());
+    }
+    let pool = get_pool(workers)?;
+    pool.install(|| {
+        out[..batch * ffn_dim]
+            .par_chunks_mut(ffn_dim)
+            .enumerate()
+            .for_each(|(b, dst)| eval_row(b, dst));
+    });
     Ok(())
 }
 
@@ -233,25 +368,28 @@ unsafe fn fast_exp_neg_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn swiglu_avx2(gate: &mut [f32], up: &[f32]) {
+unsafe fn swiglu_ptrs_avx2(dst: *mut f32, gate: *const f32, up: *const f32, len: usize) {
     use std::arch::x86_64::*;
     let one = _mm256_set1_ps(1.0);
-    let chunks = gate.len() / 8;
+    let chunks = len / 8;
     for i in 0..chunks {
-        // SAFETY: `i * 8 + 8 <= gate.len() == up.len()`.
+        // SAFETY: `i * 8 + 8 <= len` for `dst`, `gate`, and `up`.
         unsafe {
-            let g = _mm256_loadu_ps(gate.as_ptr().add(i * 8));
-            let u = _mm256_loadu_ps(up.as_ptr().add(i * 8));
+            let g = _mm256_loadu_ps(gate.add(i * 8));
+            let u = _mm256_loadu_ps(up.add(i * 8));
             let e = fast_exp_neg_avx2(g);
             let sig = _mm256_div_ps(one, _mm256_add_ps(one, e));
             let res = _mm256_mul_ps(_mm256_mul_ps(g, sig), u);
-            _mm256_storeu_ps(gate.as_mut_ptr().add(i * 8), res);
+            _mm256_storeu_ps(dst.add(i * 8), res);
         }
     }
-    for i in (chunks * 8)..gate.len() {
-        let g = gate[i];
-        let sig = 1.0 / (1.0 + (-g).exp());
-        gate[i] = (g * sig) * up[i];
+    for i in (chunks * 8)..len {
+        // SAFETY: `i < len`.
+        unsafe {
+            let g = *gate.add(i);
+            let sig = 1.0 / (1.0 + (-g).exp());
+            *dst.add(i) = (g * sig) * *up.add(i);
+        }
     }
 }
 
@@ -298,42 +436,153 @@ pub fn attention_gqa(
         let q_head = &q[h * head_dim..(h + 1) * head_dim];
         let kv_head = h / kv_mul;
         let att = &mut att_scratch[h * max_ctx..h * max_ctx + steps];
-
-        for (t, score_slot) in att.iter_mut().enumerate() {
-            let k_off = t * kv_dim + kv_head * head_dim;
-            let k_head = &k_cache[k_off..k_off + head_dim];
+        attention_single_head(
+            &mut out[h * head_dim..(h + 1) * head_dim],
+            q_head,
+            k_cache,
+            v_cache,
+            att,
+            kv_head,
+            kv_dim,
+            head_dim,
+            scale,
             #[cfg(target_arch = "x86_64")]
-            let dot = if use_avx2 {
-                // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
-                unsafe { dot_f32_avx2(q_head, k_head) }
-            } else {
-                dot_f32_scalar(q_head, k_head)
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let dot = dot_f32_scalar(q_head, k_head);
-            *score_slot = dot * scale;
-        }
-
-        softmax_inplace(att);
-
-        let out_head = &mut out[h * head_dim..(h + 1) * head_dim];
-        out_head.fill(0.0);
-        for (t, &weight) in att.iter().enumerate() {
-            let v_off = t * kv_dim + kv_head * head_dim;
-            let v_head = &v_cache[v_off..v_off + head_dim];
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
-                unsafe { axpy_f32_avx2(out_head, v_head, weight) };
-                continue;
-            }
-            for i in 0..head_dim {
-                out_head[i] += weight * v_head[i];
-            }
-        }
+            use_avx2,
+        );
     }
 
     Ok(())
+}
+
+/// Batched causal GQA attention across `batch` consecutive positions `start_pos .. start_pos + batch`,
+/// parallelized across workers.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_gqa_batch(
+    out: &mut [f32],
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    start_pos: usize,
+    batch: usize,
+    head_count: usize,
+    head_count_kv: usize,
+    head_dim: usize,
+    threads: usize,
+) -> Result<(), KernelError> {
+    if batch == 0 || head_count == 0 {
+        return Ok(());
+    }
+    let kv_dim = head_count_kv * head_dim;
+    let q_dim = head_count * head_dim;
+    let last_steps = start_pos + batch;
+    if q.len() < batch * q_dim
+        || out.len() < batch * q_dim
+        || k_cache.len() < last_steps * kv_dim
+        || v_cache.len() < last_steps * kv_dim
+    {
+        return Err(KernelError::DimensionMismatch {
+            expected: batch * q_dim,
+            actual: q.len().min(out.len()),
+        });
+    }
+
+    let kv_mul = (head_count / head_count_kv.max(1)).max(1);
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = head_dim >= 8
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma");
+
+    let eval_item = |b: usize, out_b: &mut [f32]| {
+        let steps = start_pos + b + 1;
+        let mut att_stack = [0.0f32; 512];
+        let mut att_heap = Vec::new();
+        let att: &mut [f32] = if steps <= att_stack.len() {
+            &mut att_stack[..steps]
+        } else {
+            att_heap.resize(steps, 0.0);
+            &mut att_heap
+        };
+        let q_b = &q[b * q_dim..(b + 1) * q_dim];
+        for h in 0..head_count {
+            let kv_head = h / kv_mul;
+            attention_single_head(
+                &mut out_b[h * head_dim..(h + 1) * head_dim],
+                &q_b[h * head_dim..(h + 1) * head_dim],
+                k_cache,
+                v_cache,
+                att,
+                kv_head,
+                kv_dim,
+                head_dim,
+                scale,
+                #[cfg(target_arch = "x86_64")]
+                use_avx2,
+            );
+        }
+    };
+
+    let workers = threads.max(1).min(batch);
+    if workers == 1 || batch < 4 {
+        for b in 0..batch {
+            eval_item(b, &mut out[b * q_dim..(b + 1) * q_dim]);
+        }
+        return Ok(());
+    }
+    let pool = get_pool(workers)?;
+    pool.install(|| {
+        out[..batch * q_dim]
+            .par_chunks_mut(q_dim)
+            .enumerate()
+            .for_each(|(b, out_b)| eval_item(b, out_b));
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_single_head(
+    out_head: &mut [f32],
+    q_head: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    att: &mut [f32],
+    kv_head: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    scale: f32,
+    #[cfg(target_arch = "x86_64")] use_avx2: bool,
+) {
+    for (t, score_slot) in att.iter_mut().enumerate() {
+        let k_off = t * kv_dim + kv_head * head_dim;
+        let k_head = &k_cache[k_off..k_off + head_dim];
+        #[cfg(target_arch = "x86_64")]
+        let dot = if use_avx2 {
+            // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+            unsafe { dot_f32_avx2(q_head, k_head) }
+        } else {
+            dot_f32_scalar(q_head, k_head)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let dot = dot_f32_scalar(q_head, k_head);
+        *score_slot = dot * scale;
+    }
+
+    softmax_inplace(att);
+
+    out_head.fill(0.0);
+    for (t, &weight) in att.iter().enumerate() {
+        let v_off = t * kv_dim + kv_head * head_dim;
+        let v_head = &v_cache[v_off..v_off + head_dim];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+            unsafe { axpy_f32_avx2(out_head, v_head, weight) };
+            continue;
+        }
+        for i in 0..head_dim {
+            out_head[i] += weight * v_head[i];
+        }
+    }
 }
 
 #[inline]
