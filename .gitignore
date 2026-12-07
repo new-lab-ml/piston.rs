@@ -1,6 +1,7 @@
 # AI Agent instructions & local roadmap (kept local)
 AGENTS.md
 ROADMAP.md
+/llama.cpp/
 
 # Rust / Cargo
 /target/
