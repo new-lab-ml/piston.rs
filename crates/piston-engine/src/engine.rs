@@ -8,13 +8,14 @@ use piston_gguf::{GgmlType, GgufFile, TensorInfo};
 use piston_hw::{HardwareProfile, PlacementMode, PlacementPlan, plan_placement};
 use piston_io::{DiskWeightSource, MmapWeightSource, TensorRegion, WeightSource};
 use piston_kernels::{
-    ScratchBuffer, attention_gqa, dequantize_row, mat_vec_mul, rmsnorm, rope_inplace,
+    ScratchBuffer, attention_gqa, dequantize_row, mat_mat_mul, mat_vec_mul, rmsnorm, rope_inplace,
     swiglu_inplace, top_k_softmax_routing,
 };
 
 use crate::config::ModelConfig;
 use crate::error::EngineError;
 use crate::sampler::{Sampler, SamplerConfig};
+use crate::speculative::{NgramDrafter, verify_deterministic_draft};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, Clone)]
@@ -114,6 +115,69 @@ pub struct GenerationStats {
     pub turn_source_bytes_read: u64,
 }
 
+struct BatchScratch {
+    x: Vec<f32>,
+    xb: Vec<f32>,
+    xb2: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    qkv_fused: Vec<f32>,
+    hb: Vec<f32>,
+    hb2: Vec<f32>,
+    ffn_fused: Vec<f32>,
+    att_out: Vec<f32>,
+    logits: Vec<f32>,
+}
+
+impl BatchScratch {
+    fn new() -> Self {
+        Self {
+            x: Vec::new(),
+            xb: Vec::new(),
+            xb2: Vec::new(),
+            q: Vec::new(),
+            k: Vec::new(),
+            v: Vec::new(),
+            qkv_fused: Vec::new(),
+            hb: Vec::new(),
+            hb2: Vec::new(),
+            ffn_fused: Vec::new(),
+            att_out: Vec::new(),
+            logits: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure(
+        &mut self,
+        batch: usize,
+        embd: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        ffn_dim: usize,
+        vocab_size: usize,
+    ) {
+        let ensure_len = |buf: &mut Vec<f32>, len: usize| {
+            if buf.len() < len {
+                buf.resize(len, 0.0);
+            }
+        };
+        ensure_len(&mut self.x, batch * embd);
+        ensure_len(&mut self.xb, batch * embd);
+        ensure_len(&mut self.xb2, batch * embd);
+        ensure_len(&mut self.q, batch * q_dim);
+        ensure_len(&mut self.k, batch * kv_dim);
+        ensure_len(&mut self.v, batch * kv_dim);
+        ensure_len(&mut self.qkv_fused, batch * (q_dim + 2 * kv_dim));
+        ensure_len(&mut self.hb, batch * ffn_dim);
+        ensure_len(&mut self.hb2, batch * ffn_dim);
+        ensure_len(&mut self.ffn_fused, batch * ffn_dim * 2);
+        ensure_len(&mut self.att_out, batch * q_dim);
+        ensure_len(&mut self.logits, batch * vocab_size);
+    }
+}
+
 /// Core transformer inference engine with hybrid RAM/Disk weight caching.
 pub struct Engine {
     pub config: ModelConfig,
@@ -133,7 +197,9 @@ pub struct Engine {
     v_cache: Vec<Vec<f32>>,
     kv_pos: usize,
     token_history: Vec<u32>,
+    drafter: NgramDrafter,
     scratch: ScratchBuffer,
+    batch: BatchScratch,
     fused_qkv_buf: Vec<f32>,
     fused_ffn_buf: Vec<f32>,
     norm_f32_cache: HashMap<usize, Vec<f32>>,
@@ -296,7 +362,9 @@ impl Engine {
             v_cache,
             kv_pos: 0,
             token_history: Vec::new(),
+            drafter: NgramDrafter::new(),
             scratch,
+            batch: BatchScratch::new(),
             fused_qkv_buf: vec![0.0; q_dim + 2 * kv_dim],
             fused_ffn_buf: vec![0.0; ffn_buf_len],
             norm_f32_cache: HashMap::new(),
@@ -320,6 +388,7 @@ impl Engine {
     pub fn reset_context(&mut self) {
         self.kv_pos = 0;
         self.token_history.clear();
+        self.drafter.reset();
     }
 
     fn pin_critical_weights<F>(&mut self, on_progress: &mut F) -> Result<(), EngineError>
@@ -862,6 +931,500 @@ impl Engine {
         Ok(&self.scratch.logits)
     }
 
+    /// Runs a batched forward pass for `tokens` at positions `start_pos .. start_pos + tokens.len()`,
+    /// returning `[tokens.len() * vocab_size]` logits.
+    pub fn forward_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<&[f32], EngineError> {
+        let batch = tokens.len();
+        if batch == 0 {
+            return Ok(&[]);
+        }
+        let vocab = self.config.vocab_size;
+        if batch == 1 {
+            self.forward_token(tokens[0], start_pos)?;
+            self.batch.logits.resize(vocab, 0.0);
+            self.batch.logits[..vocab].copy_from_slice(&self.scratch.logits[..vocab]);
+            return Ok(&self.batch.logits[..vocab]);
+        }
+
+        let embd = self.config.embedding_length;
+        let q_dim = self.config.head_count * self.config.head_dim;
+        let kv_dim = self.config.head_count_kv * self.config.head_dim;
+        let ffn_len = self.config.feed_forward_length;
+        let eps = self.config.rms_norm_eps;
+        let simd = self.hw.simd;
+        let threads = self.threads;
+
+        self.batch
+            .ensure(batch, embd, q_dim, kv_dim, ffn_len, vocab);
+
+        let embd_bytes = self.load_tensor_bytes(&self.token_embd)?;
+        let row_bytes = self
+            .token_embd
+            .ggml_type
+            .byte_size(embd as u64)
+            .ok_or_else(|| {
+                EngineError::InvalidConfig(format!(
+                    "unsupported embedding quant type {}",
+                    self.token_embd.ggml_type
+                ))
+            })? as usize;
+
+        for (b, &token_id) in tokens.iter().enumerate() {
+            let tid = token_id as usize;
+            if tid >= vocab {
+                return Err(EngineError::TokenOutOfRange(token_id, vocab));
+            }
+            let row_slice = &embd_bytes[tid * row_bytes..(tid + 1) * row_bytes];
+            dequantize_row(
+                self.token_embd.ggml_type,
+                row_slice,
+                &mut self.batch.x[b * embd..(b + 1) * embd],
+            )?;
+        }
+
+        for l in 0..self.config.block_count {
+            let attn_norm_w = &self.norm_f32_cache[&self.layers[l].attn_norm.index];
+            for b in 0..batch {
+                rmsnorm(
+                    &mut self.batch.xb[b * embd..(b + 1) * embd],
+                    &self.batch.x[b * embd..(b + 1) * embd],
+                    attn_norm_w,
+                    eps,
+                )?;
+            }
+
+            match &self.layers[l].qkv {
+                QkvWeights::Fused { qkv } => {
+                    let w = self.load_tensor_bytes(qkv)?;
+                    let fused_rows = qkv.rows;
+                    mat_mat_mul(
+                        qkv.ggml_type,
+                        &w,
+                        fused_rows,
+                        qkv.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut self.batch.qkv_fused[..batch * fused_rows],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    for b in 0..batch {
+                        let src = &self.batch.qkv_fused[b * fused_rows..(b + 1) * fused_rows];
+                        self.batch.q[b * q_dim..(b + 1) * q_dim].copy_from_slice(&src[..q_dim]);
+                        self.batch.k[b * kv_dim..(b + 1) * kv_dim]
+                            .copy_from_slice(&src[q_dim..q_dim + kv_dim]);
+                        self.batch.v[b * kv_dim..(b + 1) * kv_dim]
+                            .copy_from_slice(&src[q_dim + kv_dim..q_dim + 2 * kv_dim]);
+                    }
+                }
+                QkvWeights::Split {
+                    q,
+                    k,
+                    v,
+                    q_bias,
+                    k_bias,
+                    v_bias,
+                } => {
+                    let wq = self.load_tensor_bytes(q)?;
+                    mat_mat_mul(
+                        q.ggml_type,
+                        &wq,
+                        q.rows,
+                        q.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut self.batch.q[..batch * q_dim],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    let wk = self.load_tensor_bytes(k)?;
+                    mat_mat_mul(
+                        k.ggml_type,
+                        &wk,
+                        k.rows,
+                        k.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut self.batch.k[..batch * kv_dim],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    let wv = self.load_tensor_bytes(v)?;
+                    mat_mat_mul(
+                        v.ggml_type,
+                        &wv,
+                        v.rows,
+                        v.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut self.batch.v[..batch * kv_dim],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    if let Some(bias) = q_bias {
+                        let raw_b = self.load_tensor_bytes(bias)?;
+                        let mut b_f32 = vec![0.0f32; bias.cols];
+                        dequantize_row(bias.ggml_type, &raw_b, &mut b_f32)?;
+                        for b in 0..batch {
+                            for (dst, &bv) in self.batch.q[b * q_dim..(b + 1) * q_dim]
+                                .iter_mut()
+                                .zip(b_f32.iter())
+                            {
+                                *dst += bv;
+                            }
+                        }
+                    }
+                    if let Some(bias) = k_bias {
+                        let raw_b = self.load_tensor_bytes(bias)?;
+                        let mut b_f32 = vec![0.0f32; bias.cols];
+                        dequantize_row(bias.ggml_type, &raw_b, &mut b_f32)?;
+                        for b in 0..batch {
+                            for (dst, &bv) in self.batch.k[b * kv_dim..(b + 1) * kv_dim]
+                                .iter_mut()
+                                .zip(b_f32.iter())
+                            {
+                                *dst += bv;
+                            }
+                        }
+                    }
+                    if let Some(bias) = v_bias {
+                        let raw_b = self.load_tensor_bytes(bias)?;
+                        let mut b_f32 = vec![0.0f32; bias.cols];
+                        dequantize_row(bias.ggml_type, &raw_b, &mut b_f32)?;
+                        for b in 0..batch {
+                            for (dst, &bv) in self.batch.v[b * kv_dim..(b + 1) * kv_dim]
+                                .iter_mut()
+                                .zip(b_f32.iter())
+                            {
+                                *dst += bv;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for b in 0..batch {
+                let pos = start_pos + b;
+                apply_partial_rope(
+                    &mut self.batch.q[b * q_dim..(b + 1) * q_dim],
+                    self.config.head_count,
+                    self.config.head_dim,
+                    self.config.rope_dim,
+                    pos,
+                    self.config.rope_freq_base,
+                    self.config.neox_rope,
+                )?;
+                apply_partial_rope(
+                    &mut self.batch.k[b * kv_dim..(b + 1) * kv_dim],
+                    self.config.head_count_kv,
+                    self.config.head_dim,
+                    self.config.rope_dim,
+                    pos,
+                    self.config.rope_freq_base,
+                    self.config.neox_rope,
+                )?;
+                let k_off = pos * kv_dim;
+                self.k_cache[l][k_off..k_off + kv_dim]
+                    .copy_from_slice(&self.batch.k[b * kv_dim..(b + 1) * kv_dim]);
+                self.v_cache[l][k_off..k_off + kv_dim]
+                    .copy_from_slice(&self.batch.v[b * kv_dim..(b + 1) * kv_dim]);
+            }
+
+            for b in 0..batch {
+                let pos = start_pos + b;
+                attention_gqa(
+                    &mut self.batch.att_out[b * q_dim..(b + 1) * q_dim],
+                    &self.batch.q[b * q_dim..(b + 1) * q_dim],
+                    &self.k_cache[l],
+                    &self.v_cache[l],
+                    &mut self.scratch.att,
+                    pos,
+                    self.config.head_count,
+                    self.config.head_count_kv,
+                    self.config.head_dim,
+                )?;
+            }
+
+            let wo_slot = &self.layers[l].attn_output;
+            let wo = self.load_tensor_bytes(wo_slot)?;
+            mat_mat_mul(
+                wo_slot.ggml_type,
+                &wo,
+                wo_slot.rows,
+                wo_slot.cols,
+                &self.batch.att_out[..batch * q_dim],
+                &mut self.batch.xb2[..batch * embd],
+                batch,
+                threads,
+                simd,
+            )?;
+            for i in 0..(batch * embd) {
+                self.batch.x[i] += self.batch.xb2[i];
+            }
+
+            let ffn_norm_w = &self.norm_f32_cache[&self.layers[l].ffn_norm.index];
+            for b in 0..batch {
+                rmsnorm(
+                    &mut self.batch.xb[b * embd..(b + 1) * embd],
+                    &self.batch.x[b * embd..(b + 1) * embd],
+                    ffn_norm_w,
+                    eps,
+                )?;
+            }
+
+            match &self.layers[l].ffn {
+                FfnWeights::DenseFused { gate_up, down } => {
+                    let ffn_dim = down.cols;
+                    let w_gu = self.load_tensor_bytes(gate_up)?;
+                    let gu_rows = gate_up.rows;
+                    mat_mat_mul(
+                        gate_up.ggml_type,
+                        &w_gu,
+                        gu_rows,
+                        gate_up.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut self.batch.ffn_fused[..batch * gu_rows],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    for b in 0..batch {
+                        let src = &self.batch.ffn_fused[b * gu_rows..(b + 1) * gu_rows];
+                        self.batch.hb[b * ffn_dim..(b + 1) * ffn_dim]
+                            .copy_from_slice(&src[..ffn_dim]);
+                        self.batch.hb2[b * ffn_dim..(b + 1) * ffn_dim]
+                            .copy_from_slice(&src[ffn_dim..2 * ffn_dim]);
+                        swiglu_inplace(
+                            &mut self.batch.hb[b * ffn_dim..(b + 1) * ffn_dim],
+                            &self.batch.hb2[b * ffn_dim..(b + 1) * ffn_dim],
+                        )?;
+                    }
+                    let w_down = self.load_tensor_bytes(down)?;
+                    mat_mat_mul(
+                        down.ggml_type,
+                        &w_down,
+                        down.rows,
+                        down.cols,
+                        &self.batch.hb[..batch * ffn_dim],
+                        &mut self.batch.xb2[..batch * embd],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    for i in 0..(batch * embd) {
+                        self.batch.x[i] += self.batch.xb2[i];
+                    }
+                }
+                FfnWeights::DenseSplit { gate, up, down } => {
+                    let ffn_dim = down.cols;
+                    let w_g = self.load_tensor_bytes(gate)?;
+                    mat_mat_mul(
+                        gate.ggml_type,
+                        &w_g,
+                        gate.rows,
+                        gate.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut self.batch.hb[..batch * ffn_dim],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    let w_u = self.load_tensor_bytes(up)?;
+                    mat_mat_mul(
+                        up.ggml_type,
+                        &w_u,
+                        up.rows,
+                        up.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut self.batch.hb2[..batch * ffn_dim],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    for b in 0..batch {
+                        swiglu_inplace(
+                            &mut self.batch.hb[b * ffn_dim..(b + 1) * ffn_dim],
+                            &self.batch.hb2[b * ffn_dim..(b + 1) * ffn_dim],
+                        )?;
+                    }
+                    let w_down = self.load_tensor_bytes(down)?;
+                    mat_mat_mul(
+                        down.ggml_type,
+                        &w_down,
+                        down.rows,
+                        down.cols,
+                        &self.batch.hb[..batch * ffn_dim],
+                        &mut self.batch.xb2[..batch * embd],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    for i in 0..(batch * embd) {
+                        self.batch.x[i] += self.batch.xb2[i];
+                    }
+                }
+                FfnWeights::Moe {
+                    router,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                    shared_gate,
+                    shared_up,
+                    shared_down,
+                } => {
+                    let w_r = self.load_tensor_bytes(router)?;
+                    let n_exps = self.config.expert_count.max(1);
+                    let exp_ffn = down_exps.cols;
+                    let mut router_logits = vec![0.0f32; batch * router.rows];
+                    mat_mat_mul(
+                        router.ggml_type,
+                        &w_r,
+                        router.rows,
+                        router.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut router_logits,
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+
+                    for b in 0..batch {
+                        let rl = &mut router_logits[b * router.rows..(b + 1) * router.rows];
+                        let selected =
+                            top_k_softmax_routing(rl, self.config.expert_used_count.max(1));
+                        self.scratch.expert_accum.fill(0.0);
+                        let xb_b = &self.batch.xb[b * embd..(b + 1) * embd];
+
+                        for (exp_id, weight) in selected {
+                            let wg = self.load_expert_slice(gate_exps, exp_id, n_exps)?;
+                            let wu = self.load_expert_slice(up_exps, exp_id, n_exps)?;
+                            let wd = self.load_expert_slice(down_exps, exp_id, n_exps)?;
+                            mat_vec_mul(
+                                gate_exps.ggml_type,
+                                &wg,
+                                exp_ffn,
+                                embd,
+                                xb_b,
+                                &mut self.scratch.hb[..exp_ffn],
+                                threads,
+                                simd,
+                            )?;
+                            mat_vec_mul(
+                                up_exps.ggml_type,
+                                &wu,
+                                exp_ffn,
+                                embd,
+                                xb_b,
+                                &mut self.scratch.hb2[..exp_ffn],
+                                threads,
+                                simd,
+                            )?;
+                            swiglu_inplace(
+                                &mut self.scratch.hb[..exp_ffn],
+                                &self.scratch.hb2[..exp_ffn],
+                            )?;
+                            mat_vec_mul(
+                                down_exps.ggml_type,
+                                &wd,
+                                embd,
+                                exp_ffn,
+                                &self.scratch.hb[..exp_ffn],
+                                &mut self.scratch.xb2,
+                                threads,
+                                simd,
+                            )?;
+                            for i in 0..embd {
+                                self.scratch.expert_accum[i] += weight * self.scratch.xb2[i];
+                            }
+                        }
+
+                        for i in 0..embd {
+                            self.batch.x[b * embd + i] += self.scratch.expert_accum[i];
+                        }
+                    }
+
+                    if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
+                        let sh_dim = sd.cols;
+                        let wsg = self.load_tensor_bytes(sg)?;
+                        mat_mat_mul(
+                            sg.ggml_type,
+                            &wsg,
+                            sg.rows,
+                            sg.cols,
+                            &self.batch.xb[..batch * embd],
+                            &mut self.batch.hb[..batch * sh_dim],
+                            batch,
+                            threads,
+                            simd,
+                        )?;
+                        let wsu = self.load_tensor_bytes(su)?;
+                        mat_mat_mul(
+                            su.ggml_type,
+                            &wsu,
+                            su.rows,
+                            su.cols,
+                            &self.batch.xb[..batch * embd],
+                            &mut self.batch.hb2[..batch * sh_dim],
+                            batch,
+                            threads,
+                            simd,
+                        )?;
+                        for b in 0..batch {
+                            swiglu_inplace(
+                                &mut self.batch.hb[b * sh_dim..(b + 1) * sh_dim],
+                                &self.batch.hb2[b * sh_dim..(b + 1) * sh_dim],
+                            )?;
+                        }
+                        let wsd = self.load_tensor_bytes(sd)?;
+                        mat_mat_mul(
+                            sd.ggml_type,
+                            &wsd,
+                            sd.rows,
+                            sd.cols,
+                            &self.batch.hb[..batch * sh_dim],
+                            &mut self.batch.xb2[..batch * embd],
+                            batch,
+                            threads,
+                            simd,
+                        )?;
+                        for i in 0..(batch * embd) {
+                            self.batch.x[i] += self.batch.xb2[i];
+                        }
+                    }
+                }
+            }
+        }
+
+        let out_norm_w = &self.norm_f32_cache[&self.output_norm.index];
+        for b in 0..batch {
+            rmsnorm(
+                &mut self.batch.xb[b * embd..(b + 1) * embd],
+                &self.batch.x[b * embd..(b + 1) * embd],
+                out_norm_w,
+                eps,
+            )?;
+        }
+
+        let out_w = self.load_tensor_bytes(&self.output)?;
+        mat_mat_mul(
+            self.output.ggml_type,
+            &out_w,
+            self.output.rows,
+            self.output.cols,
+            &self.batch.xb[..batch * embd],
+            &mut self.batch.logits[..batch * vocab],
+            batch,
+            threads,
+            simd,
+        )?;
+
+        Ok(&self.batch.logits[..batch * vocab])
+    }
+
     fn load_expert_slice(
         &self,
         slot: &TensorSlot,
@@ -887,6 +1450,23 @@ impl Engine {
         prompt: &str,
         max_tokens: usize,
         sampler_cfg: SamplerConfig,
+        on_chunk: F,
+    ) -> Result<GenerationStats, EngineError>
+    where
+        F: FnMut(&str),
+    {
+        self.generate_with_draft(prompt, max_tokens, sampler_cfg, None, on_chunk)
+    }
+
+    /// Generates up to `max_tokens` from `prompt`, using either an optional external
+    /// draft model (`--draft`) or the built-in zero-model n-gram drafter for lossless
+    /// speculative decoding.
+    pub fn generate_with_draft<F>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampler_cfg: SamplerConfig,
+        mut draft_engine: Option<&mut Engine>,
         mut on_chunk: F,
     ) -> Result<GenerationStats, EngineError>
     where
@@ -909,21 +1489,41 @@ impl Engine {
         let bytes_before = self.source.bytes_read();
         let eval_start = Instant::now();
         let mut pos = self.kv_pos;
-        let mut eval_count = 0usize;
-        for &tok in &prompt_tokens {
-            if pos >= max_ctx {
-                break;
-            }
-            self.forward_token(tok, pos)?;
-            self.token_history.push(tok);
-            pos += 1;
-            eval_count += 1;
+        let max_eval = prompt_tokens.len().min(max_ctx.saturating_sub(pos));
+        let prefill_tokens = &prompt_tokens[..max_eval];
+        const PREFILL_CHUNK: usize = 16;
+        let vocab = self.config.vocab_size;
+
+        for chunk in prefill_tokens.chunks(PREFILL_CHUNK) {
+            self.forward_batch(chunk, pos)?;
+            self.token_history.extend_from_slice(chunk);
+            pos += chunk.len();
         }
+        if let Some(draft) = draft_engine.as_deref_mut() {
+            let mut d_pos = draft.kv_pos;
+            for chunk in prefill_tokens.chunks(PREFILL_CHUNK) {
+                if d_pos + chunk.len() <= draft.plan.working_context_tokens as usize {
+                    draft.forward_batch(chunk, d_pos)?;
+                    draft.token_history.extend_from_slice(chunk);
+                    d_pos += chunk.len();
+                }
+            }
+            draft.kv_pos = d_pos;
+        }
+        if !prefill_tokens.is_empty() {
+            let last_chunk_len = ((prefill_tokens.len() - 1) % PREFILL_CHUNK) + 1;
+            let last_off = (last_chunk_len - 1) * vocab;
+            self.scratch.logits[..vocab]
+                .copy_from_slice(&self.batch.logits[last_off..last_off + vocab]);
+        }
+        let eval_count = prefill_tokens.len();
         let prompt_elapsed = eval_start.elapsed().as_secs_f64().max(1e-6);
         let prompt_eval_tok_per_sec = eval_count as f64 / prompt_elapsed;
 
         let mut sampler = Sampler::new(sampler_cfg);
         let mut generated_tokens = 0usize;
+        const NGRAM_DRAFT_MAX: usize = 8;
+        const MODEL_DRAFT_MAX: usize = 4;
 
         let gen_start = Instant::now();
         let mut next_tok = sampler.sample(&mut self.scratch.logits, &self.token_history);
@@ -943,9 +1543,114 @@ impl Engine {
             self.token_history.push(next_tok);
             generated_tokens += 1;
 
-            self.forward_token(next_tok, pos)?;
-            pos += 1;
-            next_tok = sampler.sample(&mut self.scratch.logits, &self.token_history);
+            if generated_tokens >= max_tokens || pos >= max_ctx {
+                break;
+            }
+
+            let remaining = (max_tokens - generated_tokens).min(max_ctx - pos - 1);
+            let draft_tokens = if let Some(draft) = draft_engine.as_deref_mut() {
+                let d_limit = MODEL_DRAFT_MAX.min(remaining);
+                let mut drafted = Vec::with_capacity(d_limit);
+                let mut d_pos = draft.kv_pos;
+                let d_max_ctx = draft.plan.working_context_tokens as usize;
+                let mut d_tok = next_tok;
+                for _ in 0..d_limit {
+                    if d_pos >= d_max_ctx || d_tok as usize >= draft.config.vocab_size {
+                        break;
+                    }
+                    draft.forward_token(d_tok, d_pos)?;
+                    draft.token_history.push(d_tok);
+                    d_pos += 1;
+                    let mut d_sampler = Sampler::new(SamplerConfig {
+                        temperature: 0.0,
+                        ..sampler_cfg
+                    });
+                    d_tok = d_sampler.sample(&mut draft.scratch.logits, &draft.token_history);
+                    drafted.push(d_tok);
+                    if draft.tokenizer.is_stop_token(d_tok) {
+                        break;
+                    }
+                }
+                draft.kv_pos = d_pos;
+                drafted
+            } else {
+                let draft_limit = NGRAM_DRAFT_MAX.min(remaining);
+                if draft_limit > 0 {
+                    self.drafter.draft(&self.token_history, draft_limit)
+                } else {
+                    Vec::new()
+                }
+            };
+
+            if draft_tokens.is_empty() {
+                self.forward_token(next_tok, pos)?;
+                pos += 1;
+                next_tok = sampler.sample(&mut self.scratch.logits, &self.token_history);
+                continue;
+            }
+
+            // Batched verification of [next_tok, draft_0, ..., draft_{k-1}] in a single weight pass.
+            let mut verify_tokens = Vec::with_capacity(1 + draft_tokens.len());
+            verify_tokens.push(next_tok);
+            verify_tokens.extend_from_slice(&draft_tokens);
+            self.forward_batch(&verify_tokens, pos)?;
+
+            let mut accepted = 0usize;
+            let mut hit_stop = false;
+            let mut rejected_next = None;
+
+            for (i, &dtok) in draft_tokens.iter().enumerate() {
+                let off = i * vocab;
+                self.scratch.logits[..vocab].copy_from_slice(&self.batch.logits[off..off + vocab]);
+                if verify_deterministic_draft(
+                    &mut self.scratch.logits[..vocab],
+                    dtok,
+                    sampler_cfg,
+                    &mut sampler,
+                    &self.token_history,
+                ) {
+                    accepted += 1;
+                    if self.tokenizer.is_stop_token(dtok) {
+                        self.token_history.push(dtok);
+                        hit_stop = true;
+                        break;
+                    }
+                    let piece = self.tokenizer.decode(&[dtok]);
+                    if !piece.is_empty() {
+                        on_chunk(&piece);
+                    }
+                    self.token_history.push(dtok);
+                    generated_tokens += 1;
+                } else {
+                    // Sample the exact corrected token from the adjusted residual distribution.
+                    let corrected = sampler.sample(&mut self.scratch.logits, &self.token_history);
+                    rejected_next = Some(corrected);
+                    break;
+                }
+            }
+
+            pos += 1 + accepted;
+            if let Some(draft) = draft_engine.as_deref_mut() {
+                // Roll back draft KV cache to match the accepted target prefix.
+                let unaccepted = draft_tokens.len().saturating_sub(accepted);
+                draft.kv_pos = draft.kv_pos.saturating_sub(unaccepted);
+                let target_hist_len = self.token_history.len();
+                if draft.token_history.len() > target_hist_len {
+                    draft.token_history.truncate(target_hist_len);
+                }
+            }
+            if hit_stop {
+                break;
+            }
+            if let Some(tok) = rejected_next {
+                next_tok = tok;
+            } else {
+                // All drafted tokens accepted; sample next from the final position's logits.
+                let last_off = draft_tokens.len() * vocab;
+                self.scratch.logits[..vocab]
+                    .copy_from_slice(&self.batch.logits[last_off..last_off + vocab]);
+                next_tok = sampler.sample(&mut self.scratch.logits, &self.token_history);
+            }
         }
         self.kv_pos = pos;
 

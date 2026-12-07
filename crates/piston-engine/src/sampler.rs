@@ -138,6 +138,10 @@ impl Sampler {
         self.candidates[0].0 as u32
     }
 
+    pub fn next_f32_unit(&mut self) -> f32 {
+        self.next_f32()
+    }
+
     fn next_f32(&mut self) -> f32 {
         // xorshift64*
         self.rng_state ^= self.rng_state >> 12;

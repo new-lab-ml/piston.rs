@@ -4,6 +4,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod sampler;
+pub mod speculative;
 pub mod tokenizer;
 
 pub use config::ModelConfig;
