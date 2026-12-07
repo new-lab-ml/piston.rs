@@ -201,6 +201,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "piston-cache"
+version = "1.0.0"
+dependencies = [
+ "piston-io",
+ "thiserror",
+]
+
+[[package]]
 name = "piston-gguf"
 version = "1.0.0"
 dependencies = [
