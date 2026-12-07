@@ -1,5 +1,5 @@
 [package]
-name = "piston-cli"
+name = "piston"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
