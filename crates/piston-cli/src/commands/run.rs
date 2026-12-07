@@ -6,15 +6,28 @@ use piston_engine::{Engine, SamplerConfig};
 use piston_hw::{PlacementMode, format_bytes};
 use piston_i18n::Lang;
 
-pub fn run(
-    path: &Path,
-    draft_path: Option<&Path>,
-    prompt: Option<&str>,
-    max_tokens: usize,
-    sampler: SamplerConfig,
-    threads: Option<usize>,
-    lang: Lang,
-) -> Result<()> {
+pub struct RunOptions<'a> {
+    pub path: &'a Path,
+    pub draft_path: Option<&'a Path>,
+    pub prompt: Option<&'a str>,
+    pub system_prompt: Option<&'a str>,
+    pub max_tokens: usize,
+    pub sampler: SamplerConfig,
+    pub threads: Option<usize>,
+    pub lang: Lang,
+}
+
+pub fn run(opts: RunOptions<'_>) -> Result<()> {
+    let RunOptions {
+        path,
+        draft_path,
+        prompt,
+        system_prompt,
+        max_tokens,
+        sampler,
+        threads,
+        lang,
+    } = opts;
     let is_tty = io::stdout().is_terminal();
     println!(
         "{} {}...",
@@ -111,6 +124,7 @@ pub fn run(
         run_turn(
             &mut engine,
             draft_engine.as_mut(),
+            system_prompt,
             p,
             max_tokens,
             sampler,
@@ -144,6 +158,7 @@ pub fn run(
         run_turn(
             &mut engine,
             draft_engine.as_mut(),
+            system_prompt,
             trimmed,
             max_tokens,
             sampler,
@@ -157,12 +172,13 @@ pub fn run(
 fn run_turn(
     engine: &mut Engine,
     draft_engine: Option<&mut Engine>,
+    system_prompt: Option<&str>,
     user_text: &str,
     max_tokens: usize,
     sampler: SamplerConfig,
     lang: Lang,
 ) -> Result<()> {
-    let formatted = format_chat_prompt(engine, user_text);
+    let formatted = format_chat_prompt(engine, system_prompt, user_text);
     let stats =
         engine.generate_with_draft(&formatted, max_tokens, sampler, draft_engine, |chunk| {
             print!("{chunk}");
@@ -202,7 +218,13 @@ fn run_turn(
     Ok(())
 }
 
-fn format_chat_prompt(engine: &Engine, user_text: &str) -> String {
+fn format_chat_prompt(engine: &Engine, system_prompt: Option<&str>, user_text: &str) -> String {
+    let sys = if engine.context_used() == 0 {
+        system_prompt.map(str::trim).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     // Detect chat template markers directly from the model's tokenizer vocabulary & metadata.
     if engine.tokenizer.encode("<|user|>", false).len() == 1 {
         let no_newline = engine
@@ -210,24 +232,43 @@ fn format_chat_prompt(engine: &Engine, user_text: &str) -> String {
             .chat_template
             .as_deref()
             .is_some_and(|tpl| tpl.contains("'|>' + message['content']"));
+        let sys_prefix = match sys {
+            Some(s) if no_newline => format!("<|system|>{s}<|end|>"),
+            Some(s) => format!("<|system|>\n{s}<|end|>\n"),
+            None => String::new(),
+        };
         if no_newline {
-            return format!("<|user|>{user_text}<|end|><|assistant|>");
+            return format!("{sys_prefix}<|user|>{user_text}<|end|><|assistant|>");
         }
-        return format!("<|user|>\n{user_text}<|end|>\n<|assistant|>\n");
+        return format!("{sys_prefix}<|user|>\n{user_text}<|end|>\n<|assistant|>\n");
     }
     if engine.tokenizer.encode("<|im_start|>", false).len() == 1 {
-        return format!("<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n");
+        let sys_prefix = sys
+            .map(|s| format!("<|im_start|>system\n{s}<|im_end|>\n"))
+            .unwrap_or_default();
+        return format!(
+            "{sys_prefix}<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n"
+        );
     }
     if engine.tokenizer.encode("<|start_header_id|>", false).len() == 1 {
+        let sys_prefix = sys
+            .map(|s| format!("<|start_header_id|>system<|end_header_id|>\n\n{s}<|eot_id|>"))
+            .unwrap_or_default();
         return format!(
-            "<|start_header_id|>user<|end_header_id|>\n\n{user_text}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+            "{sys_prefix}<|start_header_id|>user<|end_header_id|>\n\n{user_text}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
         );
     }
     if engine.tokenizer.encode("<start_of_turn>", false).len() == 1 {
-        return format!("<start_of_turn>user\n{user_text}<end_of_turn>\n<start_of_turn>model\n");
+        let content = match sys {
+            Some(s) => format!("{s}\n\n{user_text}"),
+            None => user_text.to_string(),
+        };
+        return format!("<start_of_turn>user\n{content}<end_of_turn>\n<start_of_turn>model\n");
     }
     if engine.context_used() > 0 {
         format!("\n{user_text}")
+    } else if let Some(s) = sys {
+        format!("{s}\n\n{user_text}")
     } else {
         user_text.to_string()
     }

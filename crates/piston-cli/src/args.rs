@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use piston_i18n::Lang;
 
@@ -44,44 +46,133 @@ pub enum Commands {
     Hw,
     /// Inspect a GGUF model (file path or registered model name) and plan RAM/Disk usage
     Inspect {
-        /// Path to a .gguf file (or registered model name)
+        /// Path to a .gguf file or registered model name
         target: String,
         /// Print the first N tensor descriptors
         #[arg(short = 't', long, default_value_t = 0)]
         tensors: usize,
     },
-    /// Run LLM inference on a GGUF model (interactive chat or single prompt)
+    /// Import a GGUF model into the local piston registry
+    #[command(visible_alias = "add", alias = "install")]
+    Import {
+        /// Path to a .gguf file (relative or absolute)
+        path: PathBuf,
+        /// Model name / alias (defaults to the .gguf filename stem)
+        #[arg(short = 'n', long)]
+        name: Option<String>,
+        /// Optional system prompt
+        #[arg(short = 's', long)]
+        system: Option<String>,
+        /// Default sampling temperature
+        #[arg(long)]
+        temp: Option<f32>,
+        /// Default top-k sampling cutoff
+        #[arg(long)]
+        top_k: Option<usize>,
+        /// Default top-p sampling cutoff
+        #[arg(long)]
+        top_p: Option<f32>,
+        /// Default min-p sampling cutoff
+        #[arg(long)]
+        min_p: Option<f32>,
+        /// Default repetition penalty
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
+        /// Default max tokens per turn
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Default context length
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Default worker thread count
+        #[arg(short = 't', long)]
+        threads: Option<usize>,
+        /// Skip interactive prompts and use defaults / flags
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// List registered models in the local piston registry
+    #[command(visible_alias = "ls")]
+    List,
+    /// Edit settings of a registered model
+    Edit {
+        /// Registered model name / alias
+        alias: String,
+        /// Rename model alias
+        #[arg(long)]
+        name: Option<String>,
+        /// Update GGUF file path
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Set system prompt
+        #[arg(short = 's', long)]
+        system: Option<String>,
+        /// Clear system prompt
+        #[arg(long)]
+        clear_system: bool,
+        /// Set default sampling temperature
+        #[arg(long)]
+        temp: Option<f32>,
+        /// Set default top-k sampling cutoff
+        #[arg(long)]
+        top_k: Option<usize>,
+        /// Set default top-p sampling cutoff
+        #[arg(long)]
+        top_p: Option<f32>,
+        /// Set default min-p sampling cutoff
+        #[arg(long)]
+        min_p: Option<f32>,
+        /// Set default repetition penalty
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
+        /// Set default max tokens per turn
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Set default context length
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Set default worker thread count
+        #[arg(short = 't', long)]
+        threads: Option<usize>,
+    },
+    /// Remove a model from the local registry (does not delete the .gguf file)
+    #[command(visible_alias = "remove")]
+    Rm {
+        /// Registered model name / alias
+        alias: String,
+    },
+    /// Run LLM inference on a GGUF model (file path or registered model name)
     Run {
-        /// Path to a .gguf file
+        /// Path to a .gguf file or registered model name
         target: String,
         /// Single prompt (if omitted, starts interactive chat)
         #[arg(short = 'p', long)]
         prompt: Option<String>,
-        /// Maximum tokens to generate per turn
-        #[arg(short = 'n', long, default_value_t = 256)]
-        max_tokens: usize,
-        /// Sampling temperature (0 = greedy)
-        #[arg(long, default_value_t = 0.6)]
-        temp: f32,
-        /// Top-k sampling cutoff (0 = disabled)
-        #[arg(long, default_value_t = 40)]
-        top_k: usize,
-        /// Top-p (nucleus) sampling cutoff (1.0 = disabled)
-        #[arg(long, default_value_t = 0.9)]
-        top_p: f32,
-        /// Min-p sampling cutoff relative to the max probability (0 = disabled)
-        #[arg(long, default_value_t = 0.08)]
-        min_p: f32,
-        /// Repetition penalty (1.0 = disabled)
-        #[arg(long, default_value_t = 1.0)]
-        repeat_penalty: f32,
+        /// Maximum tokens to generate per turn (default: 256)
+        #[arg(short = 'n', long)]
+        max_tokens: Option<usize>,
+        /// Sampling temperature, 0 = greedy (default: 0.6)
+        #[arg(long)]
+        temp: Option<f32>,
+        /// Top-k sampling cutoff, 0 = disabled (default: 40)
+        #[arg(long)]
+        top_k: Option<usize>,
+        /// Top-p (nucleus) sampling cutoff, 1.0 = disabled (default: 0.9)
+        #[arg(long)]
+        top_p: Option<f32>,
+        /// Min-p sampling cutoff relative to max probability, 0 = disabled (default: 0.08)
+        #[arg(long)]
+        min_p: Option<f32>,
+        /// Repetition penalty, 1.0 = disabled (default: 1.0)
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
         /// RNG seed for sampling
         #[arg(long, default_value_t = 42)]
         seed: u64,
         /// Override worker thread count
         #[arg(short = 't', long)]
         threads: Option<usize>,
-        /// Optional draft GGUF model for speculative decoding (e.g. DFlash2 / small draft)
+        /// Optional draft GGUF model for speculative decoding (file path or registered name)
         #[arg(long)]
         draft: Option<String>,
     },
@@ -115,6 +206,57 @@ mod tests {
                 assert_eq!(tensors, 5);
             }
             _ => panic!("expected Inspect command"),
+        }
+    }
+
+    #[test]
+    fn parses_db_management_commands() {
+        let import = Cli::try_parse_from([
+            "piston",
+            "import",
+            "models/phi.gguf",
+            "--name",
+            "phi4",
+            "--temp",
+            "0.2",
+            "-y",
+        ])
+        .unwrap();
+        match import.command {
+            Commands::Import {
+                path,
+                name,
+                temp,
+                yes,
+                ..
+            } => {
+                assert_eq!(path, PathBuf::from("models/phi.gguf"));
+                assert_eq!(name.as_deref(), Some("phi4"));
+                assert_eq!(temp, Some(0.2));
+                assert!(yes);
+            }
+            _ => panic!("expected Import command"),
+        }
+
+        let add_alias = Cli::try_parse_from(["piston", "add", "a.gguf"]).unwrap();
+        assert!(matches!(add_alias.command, Commands::Import { .. }));
+
+        let ls = Cli::try_parse_from(["piston", "ls"]).unwrap();
+        assert!(matches!(ls.command, Commands::List));
+
+        let edit = Cli::try_parse_from(["piston", "edit", "phi4", "--system", "be brief"]).unwrap();
+        match edit.command {
+            Commands::Edit { alias, system, .. } => {
+                assert_eq!(alias, "phi4");
+                assert_eq!(system.as_deref(), Some("be brief"));
+            }
+            _ => panic!("expected Edit command"),
+        }
+
+        let rm = Cli::try_parse_from(["piston", "rm", "phi4"]).unwrap();
+        match rm.command {
+            Commands::Rm { alias } => assert_eq!(alias, "phi4"),
+            _ => panic!("expected Rm command"),
         }
     }
 }

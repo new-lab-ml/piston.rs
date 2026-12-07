@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+piston-db.workspace = true
 piston-engine.workspace = true
 piston-gguf.workspace = true
 piston-hw.workspace = true
