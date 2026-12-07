@@ -105,11 +105,18 @@ pub struct LoadProgress {
 pub struct GenerationStats {
     pub prompt_tokens: usize,
     pub generated_tokens: usize,
+    /// Time To First Token (prefill + first token sampling) in milliseconds.
+    pub ttft_ms: f64,
+    /// Time Per Output Token / Inter-Token Latency in milliseconds.
+    pub tpot_ms: f64,
     pub prompt_eval_ms: f64,
     pub eval_ms: f64,
     pub total_ms: f64,
     pub prompt_eval_tok_per_sec: f64,
+    /// Per-user decode speed (tokens/sec).
     pub eval_tok_per_sec: f64,
+    /// Total system throughput (prompt + generated tokens / total time).
+    pub throughput_tok_per_sec: f64,
     pub cache_stats: CacheStats,
     pub source_bytes_read: u64,
     pub turn_source_bytes_read: u64,
@@ -1525,8 +1532,10 @@ impl Engine {
         const NGRAM_DRAFT_MAX: usize = 8;
         const MODEL_DRAFT_MAX: usize = 4;
 
-        let gen_start = Instant::now();
         let mut next_tok = sampler.sample(&mut self.scratch.logits, &self.token_history);
+        let mut ttft_ms: Option<f64> = None;
+        let mut decode_start: Option<Instant> = None;
+
         while generated_tokens < max_tokens && pos < max_ctx {
             if self.tokenizer.is_stop_token(next_tok) {
                 if pos < max_ctx {
@@ -1535,6 +1544,10 @@ impl Engine {
                     pos += 1;
                 }
                 break;
+            }
+            if ttft_ms.is_none() {
+                ttft_ms = Some(turn_start.elapsed().as_secs_f64() * 1000.0);
+                decode_start = Some(Instant::now());
             }
             let piece = self.tokenizer.decode(&[next_tok]);
             if !piece.is_empty() {
@@ -1654,19 +1667,36 @@ impl Engine {
         }
         self.kv_pos = pos;
 
-        let gen_elapsed = gen_start.elapsed().as_secs_f64().max(1e-6);
-        let eval_tok_per_sec = generated_tokens as f64 / gen_elapsed;
         let total_ms = turn_start.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = ttft_ms.unwrap_or(total_ms);
+        let decode_elapsed_ms = decode_start
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+
+        let (eval_tok_per_sec, tpot_ms) = if generated_tokens > 1 && decode_elapsed_ms > 0.0 {
+            let decode_tokens = (generated_tokens - 1) as f64;
+            let secs = (decode_elapsed_ms / 1000.0).max(1e-6);
+            (decode_tokens / secs, decode_elapsed_ms / decode_tokens)
+        } else if generated_tokens == 1 {
+            (1000.0 / ttft_ms.max(1e-3), ttft_ms)
+        } else {
+            (0.0, 0.0)
+        };
+        let throughput_tok_per_sec =
+            (eval_count + generated_tokens) as f64 / (total_ms / 1000.0).max(1e-6);
         let source_bytes_read = self.source.bytes_read();
 
         Ok(GenerationStats {
             prompt_tokens: eval_count,
             generated_tokens,
+            ttft_ms,
+            tpot_ms,
             prompt_eval_ms: prompt_elapsed * 1000.0,
-            eval_ms: gen_elapsed * 1000.0,
+            eval_ms: decode_elapsed_ms,
             total_ms,
             prompt_eval_tok_per_sec,
             eval_tok_per_sec,
+            throughput_tok_per_sec,
             cache_stats: self.cache.stats(),
             source_bytes_read,
             turn_source_bytes_read: source_bytes_read.saturating_sub(bytes_before),

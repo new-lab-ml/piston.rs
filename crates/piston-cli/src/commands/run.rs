@@ -175,21 +175,29 @@ fn run_turn(
         })?;
     println!();
 
-    let time_str = if stats.total_ms < 1000.0 {
-        format!("{:.0} {}", stats.total_ms, lang.tr("мс", "ms"))
+    let ttft_str = if stats.ttft_ms < 1000.0 {
+        format!("{:.0} {}", stats.ttft_ms, lang.tr("мс", "ms"))
     } else {
-        format!("{:.2} {}", stats.total_ms / 1000.0, lang.tr("с", "s"))
+        format!("{:.2} {}", stats.ttft_ms / 1000.0, lang.tr("с", "s"))
+    };
+
+    let (tpot_str, decode_str) = if stats.generated_tokens > 1 {
+        (
+            format!("{:.1} {}", stats.tpot_ms, lang.tr("мс", "ms")),
+            format!("{:.1} tok/s", stats.eval_tok_per_sec),
+        )
+    } else {
+        ("—".to_string(), "—".to_string())
     };
 
     println!(
-        "\n[{} | {} {} tok @ {:.1} tok/s | {} {} tok @ {:.1} tok/s | RAM: {} | {}: {:.0}% | {}: {}]",
-        time_str,
-        lang.tr("промпт:", "prompt:"),
-        stats.prompt_tokens,
+        "\n[TTFT: {} | TPOT: {} | {}: {} | prefill: {:.1} tok/s | throughput: {:.1} tok/s | RAM: {} | {}: {:.0}% | {}: {}]",
+        ttft_str,
+        tpot_str,
+        lang.tr("скорость", "decode"),
+        decode_str,
         stats.prompt_eval_tok_per_sec,
-        lang.tr("ответ:", "gen:"),
-        stats.generated_tokens,
-        stats.eval_tok_per_sec,
+        stats.throughput_tok_per_sec,
         format_bytes(stats.cache_stats.used_bytes()),
         lang.tr("кэш", "cache"),
         stats.cache_stats.hit_rate() * 100.0,
