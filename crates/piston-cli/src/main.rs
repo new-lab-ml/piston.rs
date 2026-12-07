@@ -20,5 +20,19 @@ fn main() -> Result<()> {
         Commands::Inspect { target, tensors } => {
             commands::inspect::run(Path::new(&target), tensors, lang)
         }
+        Commands::Run {
+            target,
+            prompt,
+            max_tokens,
+            temp,
+            threads,
+        } => commands::run::run(
+            Path::new(&target),
+            prompt.as_deref(),
+            max_tokens,
+            temp,
+            threads,
+            lang,
+        ),
     }
 }

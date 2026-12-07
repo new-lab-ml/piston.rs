@@ -50,6 +50,23 @@ pub enum Commands {
         #[arg(short = 't', long, default_value_t = 0)]
         tensors: usize,
     },
+    /// Run LLM inference on a GGUF model (interactive chat or single prompt)
+    Run {
+        /// Path to a .gguf file
+        target: String,
+        /// Single prompt (if omitted, starts interactive chat)
+        #[arg(short = 'p', long)]
+        prompt: Option<String>,
+        /// Maximum tokens to generate per turn
+        #[arg(short = 'n', long, default_value_t = 256)]
+        max_tokens: usize,
+        /// Sampling temperature (0 = greedy)
+        #[arg(long, default_value_t = 0.7)]
+        temp: f32,
+        /// Override worker thread count
+        #[arg(short = 't', long)]
+        threads: Option<usize>,
+    },
 }
 
 #[cfg(test)]
@@ -79,7 +96,7 @@ mod tests {
                 assert_eq!(target, "models/phi.gguf");
                 assert_eq!(tensors, 5);
             }
-            Commands::Hw => panic!("expected Inspect command"),
+            _ => panic!("expected Inspect command"),
         }
     }
 }
