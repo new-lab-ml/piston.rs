@@ -1,0 +1,51 @@
+# AI Agent instructions (kept local)
+AGENTS.md
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+flamegraph.svg
+perf.data
+perf.data.old
+
+# Model weights, checkpoints, and runtime caches
+*.gguf
+*.ggml
+*.safetensors
+*.bin
+*.pth
+*.pt
+*.onnx
+*.kvcache
+/models/
+/weights/
+/checkpoints/
+/cache/
+
+# Environment & local config
+.env
+.env.*
+!.env.example
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+/tmp/
+/temp/
+
+# Editors & IDEs
+.vscode/
+.idea/
+.zed/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
