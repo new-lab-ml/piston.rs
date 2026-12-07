@@ -38,26 +38,32 @@ pub fn rope_inplace(
     }
     let half = head_dim / 2;
     let pos_f = (pos as f32) * rope_freq_scale;
+    let freq_step = rope_freq_base.powf(-2.0 / head_dim as f32);
 
-    for h in 0..num_heads {
-        let head = &mut vec[h * head_dim..(h + 1) * head_dim];
-        if neox_style {
-            for i in 0..half {
-                let freq = 1.0 / rope_freq_base.powf((2 * i) as f32 / head_dim as f32);
-                let (sin, cos) = (pos_f * freq).sin_cos();
-                let x0 = head[i];
-                let x1 = head[i + half];
-                head[i] = x0 * cos - x1 * sin;
-                head[i + half] = x0 * sin + x1 * cos;
+    if neox_style {
+        let mut freq = 1.0f32;
+        for i in 0..half {
+            let (sin, cos) = (pos_f * freq).sin_cos();
+            freq *= freq_step;
+            for h in 0..num_heads {
+                let base = h * head_dim;
+                let x0 = vec[base + i];
+                let x1 = vec[base + i + half];
+                vec[base + i] = x0 * cos - x1 * sin;
+                vec[base + i + half] = x0 * sin + x1 * cos;
             }
-        } else {
-            for i in (0..head_dim).step_by(2) {
-                let freq = 1.0 / rope_freq_base.powf(i as f32 / head_dim as f32);
-                let (sin, cos) = (pos_f * freq).sin_cos();
-                let x0 = head[i];
-                let x1 = head[i + 1];
-                head[i] = x0 * cos - x1 * sin;
-                head[i + 1] = x0 * sin + x1 * cos;
+        }
+    } else {
+        let mut freq = 1.0f32;
+        for i in (0..head_dim).step_by(2) {
+            let (sin, cos) = (pos_f * freq).sin_cos();
+            freq *= freq_step;
+            for h in 0..num_heads {
+                let base = h * head_dim;
+                let x0 = vec[base + i];
+                let x1 = vec[base + i + 1];
+                vec[base + i] = x0 * cos - x1 * sin;
+                vec[base + i + 1] = x0 * sin + x1 * cos;
             }
         }
     }
@@ -130,6 +136,10 @@ pub fn attention_gqa(
 
     let kv_mul = (head_count / head_count_kv.max(1)).max(1);
     let scale = 1.0 / (head_dim as f32).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = head_dim >= 8
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma");
 
     for h in 0..head_count {
         let q_head = &q[h * head_dim..(h + 1) * head_dim];
@@ -139,10 +149,15 @@ pub fn attention_gqa(
         for (t, score_slot) in att.iter_mut().enumerate() {
             let k_off = t * kv_dim + kv_head * head_dim;
             let k_head = &k_cache[k_off..k_off + head_dim];
-            let mut dot = 0.0f32;
-            for i in 0..head_dim {
-                dot += q_head[i] * k_head[i];
-            }
+            #[cfg(target_arch = "x86_64")]
+            let dot = if use_avx2 {
+                // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+                unsafe { dot_f32_avx2(q_head, k_head) }
+            } else {
+                dot_f32_scalar(q_head, k_head)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let dot = dot_f32_scalar(q_head, k_head);
             *score_slot = dot * scale;
         }
 
@@ -153,6 +168,12 @@ pub fn attention_gqa(
         for (t, &weight) in att.iter().enumerate() {
             let v_off = t * kv_dim + kv_head * head_dim;
             let v_head = &v_cache[v_off..v_off + head_dim];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // SAFETY: Runtime CPUID check guarantees AVX2 and FMA.
+                unsafe { axpy_f32_avx2(out_head, v_head, weight) };
+                continue;
+            }
             for i in 0..head_dim {
                 out_head[i] += weight * v_head[i];
             }
@@ -160,6 +181,58 @@ pub fn attention_gqa(
     }
 
     Ok(())
+}
+
+#[inline]
+fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f32;
+    for i in 0..a.len() {
+        dot += a[i] * b[i];
+    }
+    dot
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_ps();
+    let chunks = a.len() / 8;
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= a.len() == b.len()`.
+        unsafe {
+            let av = _mm256_loadu_ps(a.as_ptr().add(i * 8));
+            let bv = _mm256_loadu_ps(b.as_ptr().add(i * 8));
+            acc = _mm256_fmadd_ps(av, bv, acc);
+        }
+    }
+    let mut buf = [0.0f32; 8];
+    // SAFETY: `buf` is 8 f32 elements on the stack.
+    unsafe { _mm256_storeu_ps(buf.as_mut_ptr(), acc) };
+    let mut sum: f32 = buf.iter().sum();
+    for i in (chunks * 8)..a.len() {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(out: &mut [f32], v: &[f32], weight: f32) {
+    use std::arch::x86_64::*;
+    let w = _mm256_set1_ps(weight);
+    let chunks = out.len() / 8;
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= out.len() == v.len()`.
+        unsafe {
+            let ov = _mm256_loadu_ps(out.as_ptr().add(i * 8));
+            let vv = _mm256_loadu_ps(v.as_ptr().add(i * 8));
+            _mm256_storeu_ps(out.as_mut_ptr().add(i * 8), _mm256_fmadd_ps(vv, w, ov));
+        }
+    }
+    for i in (chunks * 8)..out.len() {
+        out[i] += weight * v[i];
+    }
 }
 
 /// Computes softmax over router logits and returns the top-`k` `(expert_idx, normalized_weight)` pairs.

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -7,13 +8,17 @@ use rayon::prelude::*;
 
 use crate::error::KernelError;
 use crate::f16::read_f16_le;
+use crate::simd_x86::{
+    BlockQ8K, quantize_row_q8_k, vec_dot_f16_simd, vec_dot_iq4_xs_q8_k, vec_dot_q4_k_q8_k,
+    vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k, vec_dot_q8_0_q8_k,
+};
 
-const KVALUES_IQ4NL: [i8; 16] = [
+pub(crate) const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
 #[inline]
-fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
+pub(crate) fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
     if j < 4 {
         (scales[j] & 63, scales[j + 4] & 63)
     } else {
@@ -249,13 +254,7 @@ pub fn vec_dot(
 
     match ty {
         GgmlType::F32 => Ok(vec_dot_f32(&weights[..expected_bytes], x, simd)),
-        GgmlType::F16 => Ok(weights[..expected_bytes]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(x.iter())
-            .map(|(c, &xv)| read_f16_le(c) * xv)
-            .sum()),
+        GgmlType::F16 => Ok(vec_dot_f16_simd(&weights[..expected_bytes], x, simd)),
         GgmlType::Q8_0 => Ok(vec_dot_q8_0(&weights[..expected_bytes], x)),
         GgmlType::Q4K => Ok(vec_dot_q4_k(&weights[..expected_bytes], x)),
         GgmlType::Q5K => Ok(vec_dot_q5_k(&weights[..expected_bytes], x)),
@@ -518,6 +517,17 @@ pub fn mat_vec_mul(
         });
     }
 
+    let use_q8k = cols.is_multiple_of(256)
+        && rows >= 8
+        && matches!(
+            ty,
+            GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs
+        );
+
+    if use_q8k {
+        return mat_vec_mul_q8k(ty, weights, rows, cols, row_bytes, x, out, threads, simd);
+    }
+
     let workers = threads.max(1).min(rows.max(1));
     if workers == 1 || rows < 32 {
         for (r, slot) in out.iter_mut().enumerate() {
@@ -543,6 +553,71 @@ pub fn mat_vec_mul(
                 Ok(())
             })
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mat_vec_mul_q8k(
+    ty: GgmlType,
+    weights: &[u8],
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+    x: &[f32],
+    out: &mut [f32],
+    threads: usize,
+    simd: SimdCaps,
+) -> Result<(), KernelError> {
+    thread_local! {
+        static Q8K_BUF: RefCell<Vec<BlockQ8K>> = const { RefCell::new(Vec::new()) };
+    }
+    let blocks_len = cols / 256;
+    Q8K_BUF.with(|cell| -> Result<(), KernelError> {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < blocks_len {
+            buf.resize(blocks_len, BlockQ8K::default());
+        }
+        let x_q8 = &mut buf[..blocks_len];
+        quantize_row_q8_k(x, x_q8, simd);
+
+        let workers = threads.max(1).min(rows.max(1));
+        if workers == 1 || rows < 32 {
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &weights[r * row_bytes..(r + 1) * row_bytes];
+                *slot = vec_dot_q8k(ty, row, x_q8, simd);
+            }
+            return Ok(());
+        }
+
+        let chunk_rows = (rows / (workers * 4)).max(16).min(rows);
+        let pool = get_pool(workers)?;
+        let x_q8_ref: &[BlockQ8K] = x_q8;
+        pool.install(|| {
+            out.par_chunks_mut(chunk_rows)
+                .enumerate()
+                .for_each(|(chunk_idx, out_chunk)| {
+                    let start_row = chunk_idx * chunk_rows;
+                    let end_row = start_row + out_chunk.len();
+                    let w_chunk = &weights[start_row * row_bytes..end_row * row_bytes];
+                    for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                        let row = &w_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                        *slot = vec_dot_q8k(ty, row, x_q8_ref, simd);
+                    }
+                });
+        });
+        Ok(())
+    })
+}
+
+#[inline]
+fn vec_dot_q8k(ty: GgmlType, row: &[u8], x_q8: &[BlockQ8K], simd: SimdCaps) -> f32 {
+    match ty {
+        GgmlType::Q4K => vec_dot_q4_k_q8_k(row, x_q8, simd),
+        GgmlType::Q5K => vec_dot_q5_k_q8_k(row, x_q8, simd),
+        GgmlType::Q6K => vec_dot_q6_k_q8_k(row, x_q8, simd),
+        GgmlType::Iq4Xs => vec_dot_iq4_xs_q8_k(row, x_q8, simd),
+        GgmlType::Q8_0 => vec_dot_q8_0_q8_k(row, x_q8, simd),
+        _ => 0.0,
+    }
 }
 
 fn get_pool(threads: usize) -> Result<&'static rayon::ThreadPool, KernelError> {

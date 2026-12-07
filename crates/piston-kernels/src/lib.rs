@@ -5,6 +5,7 @@ pub mod f16;
 pub mod ops;
 pub mod quant;
 pub mod scratch;
+pub mod simd_x86;
 
 pub use error::KernelError;
 pub use ops::{
