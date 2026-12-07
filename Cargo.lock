@@ -497,6 +497,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "piston-db",
  "piston-engine",
  "piston-gguf",
  "piston-hw",
