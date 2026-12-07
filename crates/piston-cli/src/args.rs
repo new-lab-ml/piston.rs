@@ -23,7 +23,7 @@ impl LangArg {
 #[derive(Debug, Parser)]
 #[command(
     name = "piston",
-    version,
+    version = env!("PISTON_VERSION"),
     about = "piston.rs — hybrid RAM/Disk LLM inference engine"
 )]
 pub struct Cli {

@@ -191,7 +191,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "piston-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "piston-gguf"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "memmap2",
  "thiserror",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "piston-hw"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "piston-gguf",
  "sysinfo",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "piston-i18n"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "proc-macro2"
