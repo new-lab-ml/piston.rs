@@ -1,6 +1,8 @@
 mod args;
 mod commands;
 
+use std::path::Path;
+
 use anyhow::Result;
 use clap::Parser;
 
@@ -15,6 +17,8 @@ fn main() -> Result<()> {
             commands::hw::run(lang);
             Ok(())
         }
-        Commands::Inspect { path, tensors } => commands::inspect::run(&path, tensors, lang),
+        Commands::Inspect { target, tensors } => {
+            commands::inspect::run(Path::new(&target), tensors, lang)
+        }
     }
 }
