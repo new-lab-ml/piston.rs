@@ -24,6 +24,7 @@ impl Default for SamplerConfig {
 pub struct Sampler {
     cfg: SamplerConfig,
     rng_state: u64,
+    candidates: Vec<(usize, f32)>,
 }
 
 impl Sampler {
@@ -31,6 +32,7 @@ impl Sampler {
         Self {
             cfg,
             rng_state: cfg.seed.max(1),
+            candidates: Vec::new(),
         }
     }
 
@@ -58,43 +60,68 @@ impl Sampler {
         }
 
         let inv_temp = 1.0 / self.cfg.temperature;
-        for l in logits.iter_mut() {
-            *l *= inv_temp;
+        self.candidates.clear();
+
+        if self.cfg.top_k > 0 && self.cfg.top_k < logits.len() {
+            // Fast O(N) top-k selection without allocating or sorting all vocab_size elements.
+            let k = self.cfg.top_k;
+            self.candidates.reserve(k);
+            let mut min_idx = 0usize;
+            let mut min_val = f32::INFINITY;
+            for (i, &raw) in logits.iter().enumerate() {
+                if self.candidates.len() < k {
+                    self.candidates.push((i, raw));
+                    if raw < min_val {
+                        min_val = raw;
+                        min_idx = self.candidates.len() - 1;
+                    }
+                } else if raw > min_val {
+                    self.candidates[min_idx] = (i, raw);
+                    min_val = f32::INFINITY;
+                    for (j, &(_, v)) in self.candidates.iter().enumerate() {
+                        if v < min_val {
+                            min_val = v;
+                            min_idx = j;
+                        }
+                    }
+                }
+            }
+            self.candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (_, l) in &mut self.candidates {
+                *l *= inv_temp;
+            }
+        } else {
+            self.candidates
+                .extend(logits.iter().enumerate().map(|(i, &l)| (i, l * inv_temp)));
+            self.candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
         }
 
-        let mut candidates: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        if self.cfg.top_k > 0 && self.cfg.top_k < candidates.len() {
-            candidates.truncate(self.cfg.top_k);
-        }
-
-        let max_l = candidates[0].1;
+        let max_l = self.candidates[0].1;
         let mut sum = 0.0f32;
-        for (_, p) in &mut candidates {
+        for (_, p) in &mut self.candidates {
             *p = (*p - max_l).exp();
             sum += *p;
         }
         if sum > 0.0 {
-            for (_, p) in &mut candidates {
+            for (_, p) in &mut self.candidates {
                 *p /= sum;
             }
         }
 
         if self.cfg.top_p > 0.0 && self.cfg.top_p < 1.0 {
             let mut cumulative = 0.0f32;
-            let mut cutoff = candidates.len();
-            for (idx, (_, p)) in candidates.iter().enumerate() {
+            let mut cutoff = self.candidates.len();
+            for (idx, (_, p)) in self.candidates.iter().enumerate() {
                 cumulative += *p;
                 if cumulative >= self.cfg.top_p {
                     cutoff = idx + 1;
                     break;
                 }
             }
-            candidates.truncate(cutoff);
-            let new_sum: f32 = candidates.iter().map(|(_, p)| *p).sum();
+            self.candidates.truncate(cutoff);
+            let new_sum: f32 = self.candidates.iter().map(|(_, p)| *p).sum();
             if new_sum > 0.0 {
-                for (_, p) in &mut candidates {
+                for (_, p) in &mut self.candidates {
                     *p /= new_sum;
                 }
             }
@@ -102,13 +129,13 @@ impl Sampler {
 
         let r = self.next_f32();
         let mut cdf = 0.0f32;
-        for &(id, p) in &candidates {
+        for &(id, p) in &self.candidates {
             cdf += p;
             if r < cdf {
                 return id as u32;
             }
         }
-        candidates[0].0 as u32
+        self.candidates[0].0 as u32
     }
 
     fn next_f32(&mut self) -> f32 {
