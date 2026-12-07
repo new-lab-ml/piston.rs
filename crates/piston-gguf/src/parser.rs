@@ -173,6 +173,7 @@ impl GgufFile {
         let embedding_length = arch_u64("embedding_length");
         let head_count = arch_u64("attention.head_count");
         let head_count_kv = arch_u64("attention.head_count_kv");
+        let attention_key_length = arch_u64("attention.key_length");
         let expert_count = arch_u64("expert_count");
         let expert_used_count = arch_u64("expert_used_count");
 
@@ -193,6 +194,7 @@ impl GgufFile {
             embedding_length,
             head_count,
             head_count_kv,
+            attention_key_length,
             expert_count,
             expert_used_count,
             vocab_size,
@@ -224,7 +226,7 @@ impl GgufFile {
                 let raw_type = cursor.read_u32()?;
                 let value_type = GgufValueType::from_u32(raw_type)
                     .ok_or(GgufError::UnknownValueType(raw_type))?;
-                let value = cursor.read_value(value_type)?;
+                let value = cursor.read_value(value_type, 0)?;
                 metadata.insert(key, value);
             }
 
@@ -394,7 +396,8 @@ impl<'a> Cursor<'a> {
             .map_err(|_| GgufError::InvalidUtf8 { offset: start })
     }
 
-    fn read_value(&mut self, ty: GgufValueType) -> Result<MetadataValue, GgufError> {
+    fn read_value(&mut self, ty: GgufValueType, depth: usize) -> Result<MetadataValue, GgufError> {
+        const MAX_ARRAY_DEPTH: usize = 8;
         match ty {
             GgufValueType::Uint8 => Ok(MetadataValue::Uint8(self.read_u8()?)),
             GgufValueType::Int8 => Ok(MetadataValue::Int8(self.read_i8()?)),
@@ -409,6 +412,9 @@ impl<'a> Cursor<'a> {
             GgufValueType::Int64 => Ok(MetadataValue::Int64(self.read_i64()?)),
             GgufValueType::Float64 => Ok(MetadataValue::Float64(self.read_f64()?)),
             GgufValueType::Array => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    return Err(GgufError::UnexpectedEof { offset: self.pos });
+                }
                 let raw_elem = self.read_u32()?;
                 let elem_type = GgufValueType::from_u32(raw_elem)
                     .ok_or(GgufError::UnknownValueType(raw_elem))?;
@@ -421,7 +427,7 @@ impl<'a> Cursor<'a> {
                 }
                 let mut items = Vec::with_capacity(len_usize);
                 for _ in 0..len_usize {
-                    items.push(self.read_value(elem_type)?);
+                    items.push(self.read_value(elem_type, depth + 1)?);
                 }
                 Ok(MetadataValue::Array(items))
             }

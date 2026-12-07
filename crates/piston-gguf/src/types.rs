@@ -293,6 +293,7 @@ impl TensorInfo {
             || name.starts_with("output")
             || name.contains("norm")
             || name.contains("ffn_gate_inp")
+            || name.contains("_shexp")
         {
             TensorRole::SharedCritical
         } else if name.contains("attn_") {
@@ -324,6 +325,7 @@ pub struct ModelSummary {
     pub embedding_length: Option<u64>,
     pub head_count: Option<u64>,
     pub head_count_kv: Option<u64>,
+    pub attention_key_length: Option<u64>,
     pub expert_count: Option<u64>,
     pub expert_used_count: Option<u64>,
     pub vocab_size: Option<usize>,
