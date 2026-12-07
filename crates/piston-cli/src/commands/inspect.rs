@@ -2,7 +2,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use piston_gguf::GgufFile;
-use piston_hw::{HardwareProfile, PlacementMode, format_bytes, plan_placement};
+use piston_hw::{
+    Bottleneck, HardwareProfile, MeasuredBandwidth, PlacementMode, estimate_throughput,
+    format_bytes, measure_disk_bandwidth_bytes_per_sec, measure_ram_bandwidth_bytes_per_sec,
+    plan_placement,
+};
 use piston_i18n::Lang;
 
 use super::hw::print_hardware;
@@ -16,15 +20,79 @@ pub fn run(path: &Path, max_tensors: usize, lang: Lang) -> Result<()> {
         )
     })?;
     let hw = HardwareProfile::detect();
-    print_inspect(&gguf, &hw, lang, max_tensors);
+    print_inspect(path, &gguf, &hw, lang, max_tensors);
     Ok(())
 }
 
-fn print_inspect(gguf: &GgufFile, hw: &HardwareProfile, lang: Lang, max_tensors: usize) {
+fn print_inspect(
+    path: &Path,
+    gguf: &GgufFile,
+    hw: &HardwareProfile,
+    lang: Lang,
+    max_tensors: usize,
+) {
     let summary = gguf.summary();
     let plan = plan_placement(hw, &summary);
+    let ram_bw = measure_ram_bandwidth_bytes_per_sec(plan.recommended_threads);
+    let disk_bw = if plan.disk_streamed_bytes > 0 {
+        measure_disk_bandwidth_bytes_per_sec(path, summary.tensor_data_offset)
+    } else {
+        None
+    };
+    let throughput = estimate_throughput(
+        hw,
+        &summary,
+        &plan,
+        MeasuredBandwidth {
+            ram_read_bytes_per_sec: ram_bw,
+            disk_read_bytes_per_sec: disk_bw,
+        },
+    );
 
-    println!("=== {} ===", lang.tr("Метаданные GGUF", "GGUF Metadata"));
+    println!(
+        "=== {} ===",
+        lang.tr("Оценка генерации", "Estimated Generation")
+    );
+    println!(
+        "{:<24} ~{:.1} tok/s (~{:.0} {})",
+        lang.tr("Скорость генерации:", "Generation speed:"),
+        throughput.tokens_per_sec,
+        throughput.ms_per_token(),
+        lang.tr("мс/токен", "ms/token")
+    );
+    println!(
+        "{:<24} {} ({}: {}, {}: {})",
+        lang.tr("Активных весов/токен:", "Active weights/token:"),
+        format_bytes(throughput.active_weight_bytes_per_token),
+        lang.tr("RAM", "RAM"),
+        format_bytes(throughput.ram_bytes_per_token),
+        lang.tr("диск", "disk"),
+        format_bytes(throughput.disk_bytes_per_token)
+    );
+    println!(
+        "{:<24} {:.1} GB/s{}",
+        lang.tr("Замер пропускной RAM:", "Measured RAM read:"),
+        throughput.ram_bandwidth_bytes_per_sec / 1e9,
+        throughput
+            .disk_bandwidth_bytes_per_sec
+            .map(|d| format!(" | {}: {:.2} GB/s", lang.tr("диск", "disk"), d / 1e9))
+            .unwrap_or_default()
+    );
+    let bottleneck_label = match throughput.bottleneck {
+        Bottleneck::RamBandwidth => lang.tr("Пропускная способность RAM", "RAM bandwidth"),
+        Bottleneck::DiskIo => lang.tr("Чтение с диска (I/O)", "Disk I/O"),
+        Bottleneck::CpuCompute => lang.tr(
+            "Вычисления CPU (нет AVX2/NEON)",
+            "CPU compute (no AVX2/NEON)",
+        ),
+    };
+    println!(
+        "{:<24} {}",
+        lang.tr("Узкое место:", "Bottleneck:"),
+        bottleneck_label
+    );
+
+    println!("\n=== {} ===", lang.tr("Метаданные GGUF", "GGUF Metadata"));
     if let Some(name) = &summary.name {
         println!("{:<24} {}", lang.tr("Модель:", "Model:"), name);
     }
