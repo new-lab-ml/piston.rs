@@ -3,6 +3,7 @@
 pub mod error;
 pub mod f16;
 pub mod ops;
+pub mod pool;
 pub mod quant;
 pub mod scratch;
 pub mod simd_x86;
