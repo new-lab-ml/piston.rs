@@ -66,6 +66,9 @@ pub enum Commands {
         /// Override worker thread count
         #[arg(short = 't', long)]
         threads: Option<usize>,
+        /// Optional draft GGUF model for speculative decoding (e.g. DFlash2 / small draft)
+        #[arg(long)]
+        draft: Option<String>,
     },
 }
 

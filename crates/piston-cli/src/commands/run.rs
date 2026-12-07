@@ -8,6 +8,7 @@ use piston_i18n::Lang;
 
 pub fn run(
     path: &Path,
+    draft_path: Option<&Path>,
     prompt: Option<&str>,
     max_tokens: usize,
     temperature: f32,
@@ -86,13 +87,40 @@ pub fn run(
         engine.total_tensors,
     );
 
+    let mut draft_engine = if let Some(dp) = draft_path {
+        println!(
+            "{} {}...",
+            lang.tr("Загрузка draft-модели", "Loading draft model"),
+            dp.display()
+        );
+        Some(Engine::load(dp, threads).with_context(|| {
+            format!(
+                "{}: {}",
+                lang.tr(
+                    "Не удалось загрузить draft-модель",
+                    "Failed to load draft model"
+                ),
+                dp.display()
+            )
+        })?)
+    } else {
+        None
+    };
+
     let sampler = SamplerConfig {
         temperature,
         ..SamplerConfig::default()
     };
 
     if let Some(p) = prompt {
-        run_turn(&mut engine, p, max_tokens, sampler, lang)?;
+        run_turn(
+            &mut engine,
+            draft_engine.as_mut(),
+            p,
+            max_tokens,
+            sampler,
+            lang,
+        )?;
         return Ok(());
     }
 
@@ -113,9 +141,19 @@ pub fn run(
         }
         if matches!(trimmed, "/reset" | "/clear") {
             engine.reset_context();
+            if let Some(d) = draft_engine.as_mut() {
+                d.reset_context();
+            }
             continue;
         }
-        run_turn(&mut engine, trimmed, max_tokens, sampler, lang)?;
+        run_turn(
+            &mut engine,
+            draft_engine.as_mut(),
+            trimmed,
+            max_tokens,
+            sampler,
+            lang,
+        )?;
     }
 
     Ok(())
@@ -123,16 +161,18 @@ pub fn run(
 
 fn run_turn(
     engine: &mut Engine,
+    draft_engine: Option<&mut Engine>,
     user_text: &str,
     max_tokens: usize,
     sampler: SamplerConfig,
     lang: Lang,
 ) -> Result<()> {
     let formatted = format_chat_prompt(engine, user_text);
-    let stats = engine.generate(&formatted, max_tokens, sampler, |chunk| {
-        print!("{chunk}");
-        let _ = io::stdout().flush();
-    })?;
+    let stats =
+        engine.generate_with_draft(&formatted, max_tokens, sampler, draft_engine, |chunk| {
+            print!("{chunk}");
+            let _ = io::stdout().flush();
+        })?;
     println!();
 
     let time_str = if stats.total_ms < 1000.0 {

@@ -26,8 +26,10 @@ fn main() -> Result<()> {
             max_tokens,
             temp,
             threads,
+            draft,
         } => commands::run::run(
             Path::new(&target),
+            draft.as_deref().map(Path::new),
             prompt.as_deref(),
             max_tokens,
             temp,
