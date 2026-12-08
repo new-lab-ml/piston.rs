@@ -169,6 +169,7 @@ fn dispatch(cli: Cli, lang: Lang) -> Result<()> {
             seed,
             threads,
             draft,
+            no_draft,
         } => {
             let resolved = commands::db::resolve_target(&target)?;
             let draft_resolved = draft
@@ -206,6 +207,7 @@ fn dispatch(cli: Cli, lang: Lang) -> Result<()> {
             commands::run::run(commands::run::RunOptions {
                 path: &resolved.gguf_path,
                 draft_path: draft_resolved.as_ref().map(|d| d.gguf_path.as_path()),
+                no_draft,
                 prompt: prompt.as_deref(),
                 system_prompt,
                 max_tokens: effective_max_tokens,

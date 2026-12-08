@@ -59,6 +59,20 @@ use piston_kernels::{
     swiglu_inplace, top_k_softmax_routing,
 };
 
+enum DraftRef<'a> {
+    Engine(&'a mut Engine),
+    Model(&'a mut DraftModel),
+}
+
+impl DraftRef<'_> {
+    fn engine_mut(&mut self) -> &mut Engine {
+        match self {
+            Self::Engine(e) => e,
+            Self::Model(m) => m.engine_mut(),
+        }
+    }
+}
+
 enum WeightBytes<'a> {
     Pinned(&'a [u8]),
     Cached(Arc<[u8]>),
@@ -124,6 +138,7 @@ impl WeightStore {
 }
 
 use crate::config::{FfnActivation, ModelConfig};
+use crate::dflash2::DraftModel;
 use crate::error::EngineError;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::speculative::{NgramDrafter, verify_deterministic_draft};
@@ -814,6 +829,62 @@ impl Engine {
     /// Returns the number of tokens currently stored in the KV cache.
     pub fn context_used(&self) -> usize {
         self.kv_pos
+    }
+
+    pub fn working_context_tokens(&self) -> usize {
+        self.plan.working_context_tokens as usize
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.config.vocab_size
+    }
+
+    pub fn batch_logits(&self) -> &[f32] {
+        &self.batch.logits
+    }
+
+    /// Runs a single parallel forward pass over a DFlash2 diffusion block `[anchor, MASK, ...]`,
+    /// populating `batch_logits()` for all block positions in one weight pass.
+    pub fn forward_block_noncausal(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<(), EngineError> {
+        self.forward_batch_impl(tokens, start_pos, true, false, None)?;
+        self.kv_pos = start_pos + tokens.len();
+        self.token_history.extend_from_slice(tokens);
+        Ok(())
+    }
+
+    /// Runs sequential autoregressive drafting for standard non-DFlash2 draft models.
+    pub fn draft_autoregressive(
+        &mut self,
+        anchor_tok: u32,
+        max_draft: usize,
+    ) -> Result<Vec<u32>, EngineError> {
+        let mut drafted = Vec::with_capacity(max_draft);
+        let mut d_pos = self.kv_pos;
+        let d_max_ctx = self.plan.working_context_tokens as usize;
+        let mut d_tok = anchor_tok;
+        for _ in 0..max_draft {
+            if d_pos >= d_max_ctx || d_tok as usize >= self.config.vocab_size {
+                break;
+            }
+            self.forward_token(d_tok, d_pos)?;
+            self.token_history.push(d_tok);
+            d_pos += 1;
+            let mut d_sampler = Sampler::new(SamplerConfig {
+                temperature: 0.0,
+                ..SamplerConfig::default()
+            });
+            d_tok = d_sampler.sample(&mut self.scratch.logits, &self.token_history);
+            drafted.push(d_tok);
+            if self.tokenizer.is_stop_token(d_tok) {
+                break;
+            }
+        }
+        self.kv_pos = d_pos;
+        Ok(drafted)
     }
 
     /// Returns the effective context window limit for this loaded model.
@@ -3394,7 +3465,53 @@ impl Engine {
         prompt: &str,
         max_tokens: usize,
         sampler_cfg: SamplerConfig,
-        mut draft_engine: Option<&mut Engine>,
+        draft_engine: Option<&mut Engine>,
+        on_chunk: F,
+    ) -> Result<GenerationStats, EngineError>
+    where
+        F: FnMut(&str),
+    {
+        if let Some(d) = draft_engine {
+            // Preserve caller's `&mut Engine` without moving it by running the inner loop directly.
+            return self.generate_with_draft_inner(
+                prompt,
+                max_tokens,
+                sampler_cfg,
+                Some(DraftRef::Engine(d)),
+                on_chunk,
+            );
+        }
+        self.generate_with_draft_inner(prompt, max_tokens, sampler_cfg, None, on_chunk)
+    }
+
+    /// Generates up to `max_tokens` from `prompt` using a [`DraftModel`] (DFlash2 block-diffusion
+    /// or autoregressive) or falling back to the built-in n-gram drafter.
+    pub fn generate_with_draft_model<F>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampler_cfg: SamplerConfig,
+        draft_model: Option<&mut DraftModel>,
+        on_chunk: F,
+    ) -> Result<GenerationStats, EngineError>
+    where
+        F: FnMut(&str),
+    {
+        self.generate_with_draft_inner(
+            prompt,
+            max_tokens,
+            sampler_cfg,
+            draft_model.map(DraftRef::Model),
+            on_chunk,
+        )
+    }
+
+    fn generate_with_draft_inner<F>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampler_cfg: SamplerConfig,
+        mut draft_ref: Option<DraftRef<'_>>,
         mut on_chunk: F,
     ) -> Result<GenerationStats, EngineError>
     where
@@ -3439,7 +3556,8 @@ impl Engine {
             self.token_history.extend_from_slice(chunk);
             pos += chunk.len();
         }
-        if let Some(draft) = draft_engine.as_deref_mut() {
+        if let Some(draft_r) = draft_ref.as_mut() {
+            let draft = draft_r.engine_mut();
             let mut d_pos = draft.kv_pos;
             let d_chunks = prefill_tokens.len().div_ceil(PREFILL_CHUNK);
             for (c_idx, chunk) in prefill_tokens.chunks(PREFILL_CHUNK).enumerate() {
@@ -3488,31 +3606,24 @@ impl Engine {
             let remaining = (max_tokens - generated_tokens).min(max_ctx - pos - 1);
             let draft_tokens = if self.config.has_recurrent_layers() {
                 Vec::new()
-            } else if let Some(draft) = draft_engine.as_deref_mut() {
-                let d_limit = MODEL_DRAFT_MAX.min(remaining);
-                let mut drafted = Vec::with_capacity(d_limit);
-                let mut d_pos = draft.kv_pos;
-                let d_max_ctx = draft.plan.working_context_tokens as usize;
-                let mut d_tok = next_tok;
-                for _ in 0..d_limit {
-                    if d_pos >= d_max_ctx || d_tok as usize >= draft.config.vocab_size {
-                        break;
+            } else if let Some(draft_r) = draft_ref.as_mut() {
+                match draft_r {
+                    DraftRef::Model(model) => {
+                        let d_limit = if model.is_dflash2() {
+                            8
+                        } else {
+                            MODEL_DRAFT_MAX
+                        };
+                        model.draft_tokens(
+                            next_tok,
+                            d_limit.min(remaining),
+                            sampler_cfg.temperature,
+                        )?
                     }
-                    draft.forward_token(d_tok, d_pos)?;
-                    draft.token_history.push(d_tok);
-                    d_pos += 1;
-                    let mut d_sampler = Sampler::new(SamplerConfig {
-                        temperature: 0.0,
-                        ..sampler_cfg
-                    });
-                    d_tok = d_sampler.sample(&mut draft.scratch.logits, &draft.token_history);
-                    drafted.push(d_tok);
-                    if draft.tokenizer.is_stop_token(d_tok) {
-                        break;
+                    DraftRef::Engine(draft) => {
+                        draft.draft_autoregressive(next_tok, MODEL_DRAFT_MAX.min(remaining))?
                     }
                 }
-                draft.kv_pos = d_pos;
-                drafted
             } else {
                 let draft_limit = NGRAM_DRAFT_MAX.min(remaining);
                 if draft_limit > 0 {
@@ -3571,7 +3682,8 @@ impl Engine {
             }
 
             pos += 1 + accepted;
-            if let Some(draft) = draft_engine.as_deref_mut() {
+            if let Some(draft_r) = draft_ref.as_mut() {
+                let draft = draft_r.engine_mut();
                 // Roll back draft KV cache to match the accepted target prefix.
                 let unaccepted = draft_tokens.len().saturating_sub(accepted);
                 draft.kv_pos = draft.kv_pos.saturating_sub(unaccepted);

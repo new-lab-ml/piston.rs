@@ -175,6 +175,9 @@ pub enum Commands {
         /// Optional draft GGUF model for speculative decoding (file path or registered name)
         #[arg(long)]
         draft: Option<String>,
+        /// Disable automatic draft-model discovery and download prompts
+        #[arg(long)]
+        no_draft: bool,
     },
     /// Start an OpenAI-compatible HTTP API server on localhost (127.0.0.1)
     #[command(visible_alias = "serve")]

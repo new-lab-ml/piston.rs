@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS users (
     role          TEXT NOT NULL DEFAULT 'user',
     created_at    INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS draft_prefs (
+    model_path      TEXT PRIMARY KEY,
+    suppress_prompt INTEGER NOT NULL DEFAULT 0,
+    draft_path      TEXT,
+    updated_at      INTEGER NOT NULL
+);
 "#;
 
 /// SQLite-backed local registry for models and users.
@@ -197,6 +204,65 @@ impl Database {
         self.conn
             .execute("DELETE FROM models WHERE id = ?1", params![existing.id])?;
         Ok(existing)
+    }
+
+    /// Returns `true` if the user chose "skip and don't show again" for draft model prompts on `model_path`.
+    pub fn is_draft_prompt_suppressed(&self, model_path: &Path) -> DbResult<bool> {
+        let key = model_path.to_string_lossy();
+        let val: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT suppress_prompt FROM draft_prefs WHERE model_path = ?1",
+                params![key.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val.unwrap_or(0) != 0)
+    }
+
+    /// Persists whether draft download prompts should be suppressed for `model_path`.
+    pub fn set_draft_prompt_suppressed(&self, model_path: &Path, suppressed: bool) -> DbResult<()> {
+        let key = model_path.to_string_lossy();
+        let now = unix_timestamp_secs();
+        self.conn.execute(
+            "INSERT INTO draft_prefs (model_path, suppress_prompt, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(model_path) DO UPDATE SET
+               suppress_prompt = excluded.suppress_prompt,
+               updated_at = excluded.updated_at",
+            params![key.as_ref(), i64::from(suppressed), now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns a previously saved draft model path for `model_path`, if any.
+    pub fn get_saved_draft_path(&self, model_path: &Path) -> DbResult<Option<PathBuf>> {
+        let key = model_path.to_string_lossy();
+        let val: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT draft_path FROM draft_prefs WHERE model_path = ?1",
+                params![key.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val.flatten().map(PathBuf::from))
+    }
+
+    /// Saves a default draft model path for `model_path`.
+    pub fn set_saved_draft_path(&self, model_path: &Path, draft_path: &Path) -> DbResult<()> {
+        let key = model_path.to_string_lossy();
+        let dkey = draft_path.to_string_lossy();
+        let now = unix_timestamp_secs();
+        self.conn.execute(
+            "INSERT INTO draft_prefs (model_path, suppress_prompt, draft_path, updated_at)
+             VALUES (?1, 0, ?2, ?3)
+             ON CONFLICT(model_path) DO UPDATE SET
+               draft_path = excluded.draft_path,
+               updated_at = excluded.updated_at",
+            params![key.as_ref(), dkey.as_ref(), now],
+        )?;
+        Ok(())
     }
 
     /// Inserts a new user (for `--auth` in Stage 6/7).
