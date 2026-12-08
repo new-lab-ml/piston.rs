@@ -6,6 +6,7 @@ pub mod ops;
 pub mod pool;
 pub mod quant;
 pub mod scratch;
+pub mod sealkv;
 pub mod simd_x86;
 
 pub use error::KernelError;
@@ -16,3 +17,7 @@ pub use ops::{
 };
 pub use quant::{dequantize_row, is_supported_quant_type, mat_mat_mul, mat_vec_mul, vec_dot};
 pub use scratch::ScratchBuffer;
+pub use sealkv::{
+    LayerSealKvCache, SEAL_BLOCK_TOKENS, SealBits, SealedKvBlock, attention_gqa_sealkv,
+    attention_gqa_sealkv_batch, seal_kv_block,
+};

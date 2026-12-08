@@ -2,6 +2,19 @@ use piston_gguf::ModelSummary;
 
 use crate::detect::{HardwareProfile, MIB};
 
+/// KV-cache quantization mode (SealKV 4-bit default, automatic 2-bit fallback under memory pressure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvQuantMode {
+    /// SealKV 4-bit TCQ (~4.5 bits/element effective including block headers).
+    Seal4Bit,
+    /// SealKV 2-bit TCQ (~2.5 bits/element effective including block headers).
+    Seal2Bit,
+    /// Uncompressed F16 (2 bytes/element).
+    F16,
+    /// Uncompressed F32 (4 bytes/element).
+    F32,
+}
+
 /// Strategy chosen by the resource planner for a given model + hardware pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementMode {
@@ -15,12 +28,14 @@ pub enum PlacementMode {
     DiskStreamMinimal,
 }
 
-/// Concrete memory & disk routing plan for running a GGUF model.
+/// Concrete multi-tier (RAM / VRAM / Disk) routing plan for running a GGUF model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementPlan {
     pub mode: PlacementMode,
+    pub kv_quant_mode: KvQuantMode,
     pub recommended_threads: usize,
     pub safe_ram_budget_bytes: u64,
+    pub vram_budget_bytes: u64,
     pub runtime_overhead_bytes: u64,
     pub estimated_kv_cache_bytes: u64,
     pub working_context_tokens: u64,
@@ -29,36 +44,84 @@ pub struct PlacementPlan {
     pub disk_streamed_bytes: u64,
 }
 
-/// Estimates KV-cache size in bytes for `ctx_tokens` at F16 (2 bytes per element, K+V).
-pub fn estimate_kv_cache_bytes(model: &ModelSummary, ctx_tokens: u64) -> u64 {
+/// Estimates KV-cache size in bytes for `ctx_tokens` under `mode`.
+pub fn estimate_kv_cache_bytes_with_mode(
+    model: &ModelSummary,
+    ctx_tokens: u64,
+    mode: KvQuantMode,
+) -> u64 {
     let layers = model.block_count.unwrap_or(32);
     let embd = model.embedding_length.unwrap_or(2048);
     let heads = model.head_count.unwrap_or(16).max(1);
     let kv_heads = model.head_count_kv.unwrap_or(heads);
     let head_dim = model.attention_key_length.unwrap_or(embd / heads);
-    // 2 (K and V) * 2 bytes (F16) * layers * kv_heads * head_dim * ctx_tokens
-    2u64.saturating_mul(2)
+    // 2 (K and V) * layers * kv_heads * head_dim * ctx_tokens
+    let elems = 2u64
         .saturating_mul(layers)
         .saturating_mul(kv_heads)
         .saturating_mul(head_dim)
-        .saturating_mul(ctx_tokens)
+        .saturating_mul(ctx_tokens);
+    match mode {
+        KvQuantMode::F32 => elems.saturating_mul(4),
+        KvQuantMode::F16 => elems.saturating_mul(2),
+        // SealKV 4-bit + per-block offset/scale headers (~4.5 bits/elem = 9/16 bytes/elem).
+        KvQuantMode::Seal4Bit => elems.saturating_mul(9).div_ceil(16),
+        // SealKV 2-bit + per-block offset/scale headers (~2.5 bits/elem = 5/16 bytes/elem).
+        KvQuantMode::Seal2Bit => elems.saturating_mul(5).div_ceil(16),
+    }
 }
 
-/// Builds an automatic RAM vs. Disk placement plan for `model` on `hw`.
+/// Estimates KV-cache size in bytes for `ctx_tokens` using default SealKV 4-bit quantization.
+pub fn estimate_kv_cache_bytes(model: &ModelSummary, ctx_tokens: u64) -> u64 {
+    estimate_kv_cache_bytes_with_mode(model, ctx_tokens, KvQuantMode::Seal4Bit)
+}
+
+/// Builds an automatic RAM / VRAM / Disk placement plan for `model` on `hw`.
+///
+/// Uses SealKV 4-bit by default and automatically switches to SealKV 2-bit when
+/// 4-bit KV cache would squeeze weight placement or exceed 25% of the safe RAM budget.
 pub fn plan_placement(hw: &HardwareProfile, model: &ModelSummary) -> PlacementPlan {
     let safe_budget = hw.safe_ram_budget_bytes();
     let working_ctx = model.context_length.unwrap_or(4096).min(4096);
-    let kv_bytes = estimate_kv_cache_bytes(model, working_ctx);
     let runtime_overhead = 256 * MIB;
+    let total_weights = model.total_tensor_bytes;
+
+    let kv_4bit = estimate_kv_cache_bytes_with_mode(model, working_ctx, KvQuantMode::Seal4Bit);
+    let kv_2bit = estimate_kv_cache_bytes_with_mode(model, working_ctx, KvQuantMode::Seal2Bit);
+
+    let budget_4bit = safe_budget.saturating_sub(kv_4bit.saturating_add(runtime_overhead));
+    let core_needed = if model.is_moe() {
+        model
+            .shared_critical_bytes
+            .saturating_add(model.attention_bytes)
+            .saturating_add(model.other_bytes)
+    } else {
+        model.shared_critical_bytes
+    };
+
+    // Auto-switch to Seal2Bit if 4-bit KV exceeds 25% of safe RAM or prevents fitting model weights.
+    let use_2bit = kv_4bit > safe_budget / 4
+        || (total_weights > budget_4bit
+            && total_weights
+                <= safe_budget.saturating_sub(kv_2bit.saturating_add(runtime_overhead)))
+        || (core_needed > budget_4bit
+            && core_needed <= safe_budget.saturating_sub(kv_2bit.saturating_add(runtime_overhead)));
+
+    let (kv_quant_mode, kv_bytes) = if use_2bit {
+        (KvQuantMode::Seal2Bit, kv_2bit)
+    } else {
+        (KvQuantMode::Seal4Bit, kv_4bit)
+    };
 
     let budget_for_weights = safe_budget.saturating_sub(kv_bytes.saturating_add(runtime_overhead));
-    let total_weights = model.total_tensor_bytes;
 
     if total_weights <= budget_for_weights && total_weights > 0 {
         return PlacementPlan {
             mode: PlacementMode::FullRam,
+            kv_quant_mode,
             recommended_threads: hw.recommended_threads(),
             safe_ram_budget_bytes: safe_budget,
+            vram_budget_bytes: 0,
             runtime_overhead_bytes: runtime_overhead,
             estimated_kv_cache_bytes: kv_bytes,
             working_context_tokens: working_ctx,
@@ -81,8 +144,10 @@ pub fn plan_placement(hw: &HardwareProfile, model: &ModelSummary) -> PlacementPl
             let disk_streamed = total_weights.saturating_sub(core_weights + expert_cache);
             return PlacementPlan {
                 mode: PlacementMode::HybridMoeCache,
+                kv_quant_mode,
                 recommended_threads: hw.recommended_threads(),
                 safe_ram_budget_bytes: safe_budget,
+                vram_budget_bytes: 0,
                 runtime_overhead_bytes: runtime_overhead,
                 estimated_kv_cache_bytes: kv_bytes,
                 working_context_tokens: working_ctx,
@@ -100,8 +165,10 @@ pub fn plan_placement(hw: &HardwareProfile, model: &ModelSummary) -> PlacementPl
         let disk_streamed = total_weights.saturating_sub(pinned + cached);
         return PlacementPlan {
             mode: PlacementMode::HybridLayerStream,
+            kv_quant_mode,
             recommended_threads: hw.recommended_threads(),
             safe_ram_budget_bytes: safe_budget,
+            vram_budget_bytes: 0,
             runtime_overhead_bytes: runtime_overhead,
             estimated_kv_cache_bytes: kv_bytes,
             working_context_tokens: working_ctx,
@@ -114,8 +181,10 @@ pub fn plan_placement(hw: &HardwareProfile, model: &ModelSummary) -> PlacementPl
     let minimal_ram = budget_for_weights.min(total_weights);
     PlacementPlan {
         mode: PlacementMode::DiskStreamMinimal,
+        kv_quant_mode,
         recommended_threads: hw.recommended_threads(),
         safe_ram_budget_bytes: safe_budget,
+        vram_budget_bytes: 0,
         runtime_overhead_bytes: runtime_overhead,
         estimated_kv_cache_bytes: kv_bytes,
         working_context_tokens: working_ctx,

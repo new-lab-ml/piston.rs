@@ -50,12 +50,13 @@ impl StepProf {
 
 use piston_cache::{CacheStats, WeightCache, WeightKey};
 use piston_gguf::{GgmlType, GgufFile, TensorInfo};
-use piston_hw::{HardwareProfile, PlacementMode, PlacementPlan, plan_placement};
+use piston_hw::{HardwareProfile, KvQuantMode, PlacementMode, PlacementPlan, plan_placement};
 use piston_io::{BufferPool, DirectWeightSource, TensorRegion, WeightSource};
 use piston_kernels::{
-    ScratchBuffer, add_inplace, attention_gqa, attention_gqa_batch, attention_gqa_batch_masked,
-    dequantize_row, is_supported_quant_type, mat_mat_mul, mat_vec_mul, rmsnorm, rmsnorm_batch,
-    rope_inplace_ext, swiglu_batch_fused, swiglu_inplace, top_k_softmax_routing,
+    LayerSealKvCache, ScratchBuffer, SealBits, add_inplace, attention_gqa_batch_masked,
+    attention_gqa_sealkv, attention_gqa_sealkv_batch, dequantize_row, is_supported_quant_type,
+    mat_mat_mul, mat_vec_mul, rmsnorm, rmsnorm_batch, rope_inplace_ext, swiglu_batch_fused,
+    swiglu_inplace, top_k_softmax_routing,
 };
 
 enum WeightBytes<'a> {
@@ -122,7 +123,7 @@ impl WeightStore {
     }
 }
 
-use crate::config::ModelConfig;
+use crate::config::{FfnActivation, ModelConfig};
 use crate::error::EngineError;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::speculative::{NgramDrafter, verify_deterministic_draft};
@@ -166,6 +167,7 @@ impl TensorSlot {
 enum QkvWeights {
     Fused {
         qkv: TensorSlot,
+        bias: Option<TensorSlot>,
     },
     Split {
         q: TensorSlot,
@@ -182,6 +184,7 @@ struct FullAttnWeights {
     q_norm: Option<TensorSlot>,
     k_norm: Option<TensorSlot>,
     output: TensorSlot,
+    output_bias: Option<TensorSlot>,
     gated_q: bool,
 }
 
@@ -222,6 +225,10 @@ enum FfnWeights {
         up: TensorSlot,
         down: TensorSlot,
     },
+    DenseNoGate {
+        up: TensorSlot,
+        down: TensorSlot,
+    },
     Moe {
         router: TensorSlot,
         gate_exps: TensorSlot,
@@ -243,9 +250,14 @@ struct HcMixWeights {
     inject: Option<TensorSlot>,
 }
 
+#[derive(Clone)]
 enum LayerNormKind {
-    Standard(TensorSlot),
+    Standard {
+        weight: TensorSlot,
+        bias: Option<TensorSlot>,
+    },
     HyperConn(HcMixWeights),
+    Parallel,
 }
 
 struct PleLayerWeights {
@@ -384,10 +396,10 @@ pub struct Engine {
     per_layer_token_embd: Option<TensorSlot>,
     per_layer_token_embd_scale: f32,
     output: TensorSlot,
+    output_bias: Option<TensorSlot>,
     output_norm: LayerNormKind,
     layers: Vec<LayerWeights>,
-    k_cache: Vec<Vec<f32>>,
-    v_cache: Vec<Vec<f32>>,
+    kv_caches: Vec<LayerSealKvCache>,
     conv_states: Vec<Vec<f32>>,
     ssm_states: Vec<Vec<f32>>,
     ple_conv_states: Vec<Vec<f32>>,
@@ -484,6 +496,7 @@ impl Engine {
                 1.0
             };
         let output = opt_slot("output.weight")?.unwrap_or_else(|| token_embd.clone());
+        let output_bias = opt_slot("output.bias")?;
         let output_norm = if config.is_hc() {
             let norm = opt_slot("output_hc_norm.weight")?
                 .map(Ok)
@@ -502,7 +515,10 @@ impl Engine {
                 inject: None,
             })
         } else {
-            LayerNormKind::Standard(slot("output_norm.weight")?)
+            LayerNormKind::Standard {
+                weight: slot("output_norm.weight")?,
+                bias: opt_slot("output_norm.bias")?,
+            }
         };
 
         let load_hc_mix = |prefix: &str| -> Result<HcMixWeights, EngineError> {
@@ -534,9 +550,14 @@ impl Engine {
             let attn_norm = if config.is_hc() {
                 LayerNormKind::HyperConn(load_hc_mix(&format!("blk.{l}.hc_attn"))?)
             } else {
-                LayerNormKind::Standard(slot(&format!("blk.{l}.attn_norm.weight"))?)
+                LayerNormKind::Standard {
+                    weight: slot(&format!("blk.{l}.attn_norm.weight"))?,
+                    bias: opt_slot(&format!("blk.{l}.attn_norm.bias"))?,
+                }
             };
-            let attn = if config.is_recurrent_layer(l) {
+            let is_recr = config.is_recurrent_layer(l)
+                || tensor_map.contains_key(format!("blk.{l}.ssm_conv1d.weight").as_str());
+            let attn = if is_recr {
                 let qkv = if let Some(qkv_z) = opt_slot(&format!("blk.{l}.attn_qkv_gate.weight"))? {
                     DeltaNetQkv::Fused { qkv_z }
                 } else {
@@ -566,7 +587,13 @@ impl Engine {
             } else {
                 let (qkv, gated_q) =
                     if let Some(fused) = opt_slot(&format!("blk.{l}.attn_qkv.weight"))? {
-                        (QkvWeights::Fused { qkv: fused }, false)
+                        (
+                            QkvWeights::Fused {
+                                qkv: fused,
+                                bias: opt_slot(&format!("blk.{l}.attn_qkv.bias"))?,
+                            },
+                            false,
+                        )
                     } else {
                         let q = slot(&format!("blk.{l}.attn_q.weight"))?;
                         let gated_q = q.rows == q_dim * 2;
@@ -592,29 +619,33 @@ impl Engine {
                 let q_norm = opt_slot(&format!("blk.{l}.attn_q_norm.weight"))?;
                 let k_norm = opt_slot(&format!("blk.{l}.attn_k_norm.weight"))?;
                 let output = slot(&format!("blk.{l}.attn_output.weight"))?;
+                let output_bias = opt_slot(&format!("blk.{l}.attn_output.bias"))?;
                 LayerAttn::Full(FullAttnWeights {
                     qkv,
                     q_norm,
                     k_norm,
                     output,
+                    output_bias,
                     gated_q,
                 })
             };
 
             let ffn_norm = if config.is_hc() {
                 LayerNormKind::HyperConn(load_hc_mix(&format!("blk.{l}.hc_ffn"))?)
-            } else {
-                match opt_slot(&format!("blk.{l}.ffn_norm.weight"))? {
-                    Some(s) => LayerNormKind::Standard(s),
-                    None => match opt_slot(&format!("blk.{l}.post_attention_norm.weight"))? {
-                        Some(s) => LayerNormKind::Standard(s),
-                        None => {
-                            return Err(EngineError::MissingTensor(format!(
-                                "blk.{l}.ffn_norm.weight (or blk.{l}.post_attention_norm.weight)"
-                            )));
-                        }
-                    },
+            } else if let Some(s) = opt_slot(&format!("blk.{l}.ffn_norm.weight"))? {
+                LayerNormKind::Standard {
+                    weight: s,
+                    bias: opt_slot(&format!("blk.{l}.ffn_norm.bias"))?,
                 }
+            } else if let Some(s) = opt_slot(&format!("blk.{l}.post_attention_norm.weight"))? {
+                LayerNormKind::Standard {
+                    weight: s,
+                    bias: opt_slot(&format!("blk.{l}.post_attention_norm.bias"))?,
+                }
+            } else {
+                // Models with parallel attention + FFN (e.g. GPT-NeoX, GPT-J, Phi-2, Cohere)
+                // reuse the attention norm output for both branches.
+                LayerNormKind::Parallel
             };
             let post_ffn_norm = opt_slot(&format!("blk.{l}.post_ffw_norm.weight"))?;
             let ple = if config.is_ple_layer(l) {
@@ -648,9 +679,12 @@ impl Engine {
                     down: slot(&format!("blk.{l}.ffn_down.weight"))?,
                 }
             } else {
-                FfnWeights::DenseFused {
-                    gate_up: slot(&format!("blk.{l}.ffn_up.weight"))?,
-                    down: slot(&format!("blk.{l}.ffn_down.weight"))?,
+                let up = slot(&format!("blk.{l}.ffn_up.weight"))?;
+                let down = slot(&format!("blk.{l}.ffn_down.weight"))?;
+                if up.rows == down.cols * 2 {
+                    FfnWeights::DenseFused { gate_up: up, down }
+                } else {
+                    FfnWeights::DenseNoGate { up, down }
                 }
             };
 
@@ -678,8 +712,11 @@ impl Engine {
         } else {
             None
         };
-        let mut k_cache = Vec::with_capacity(config.block_count);
-        let mut v_cache = Vec::with_capacity(config.block_count);
+        let seal_bits = match plan.kv_quant_mode {
+            KvQuantMode::Seal2Bit => SealBits::Two,
+            _ => SealBits::Four,
+        };
+        let mut kv_caches = Vec::with_capacity(config.block_count);
         let mut conv_states = Vec::with_capacity(config.block_count);
         let mut ssm_states = Vec::with_capacity(config.block_count);
         let mut ple_conv_states = Vec::with_capacity(config.block_count);
@@ -692,8 +729,7 @@ impl Engine {
                 ple_conv_states.push(Vec::new());
             }
             if config.is_recurrent_layer(l) {
-                k_cache.push(Vec::new());
-                v_cache.push(Vec::new());
+                kv_caches.push(LayerSealKvCache::new(seal_bits, 0, 0, 0));
                 let key_dim = config.ssm_d_state * config.ssm_n_group;
                 let value_dim = config.ssm_d_inner;
                 let conv_channels = key_dim * 2 + value_dim;
@@ -703,8 +739,12 @@ impl Engine {
                 let head_v_dim = value_dim / num_v_heads;
                 ssm_states.push(vec![0.0f32; head_v_dim * head_v_dim * num_v_heads]);
             } else {
-                k_cache.push(vec![0.0f32; working_ctx * kv_dim]);
-                v_cache.push(vec![0.0f32; working_ctx * kv_dim]);
+                kv_caches.push(LayerSealKvCache::new(
+                    seal_bits,
+                    config.head_count_kv,
+                    config.head_dim,
+                    working_ctx,
+                ));
                 conv_states.push(Vec::new());
                 ssm_states.push(Vec::new());
             }
@@ -744,10 +784,10 @@ impl Engine {
             per_layer_token_embd,
             per_layer_token_embd_scale,
             output,
+            output_bias,
             output_norm,
             layers,
-            k_cache,
-            v_cache,
+            kv_caches,
             conv_states,
             ssm_states,
             ple_conv_states,
@@ -792,6 +832,9 @@ impl Engine {
         self.pending_eos = None;
         self.token_history.clear();
         self.drafter.reset();
+        for kv in &mut self.kv_caches {
+            kv.clear();
+        }
         for cs in &mut self.conv_states {
             cs.fill(0.0);
         }
@@ -813,7 +856,12 @@ impl Engine {
             to_pin.push(self.output.clone());
         }
         let push_norm = |nk: &LayerNormKind, dst: &mut Vec<TensorSlot>| match nk {
-            LayerNormKind::Standard(s) => dst.push(s.clone()),
+            LayerNormKind::Standard { weight, bias } => {
+                dst.push(weight.clone());
+                if let Some(b) = bias {
+                    dst.push(b.clone());
+                }
+            }
             LayerNormKind::HyperConn(hc) => {
                 dst.push(hc.norm.clone());
                 dst.push(hc.up.clone());
@@ -827,7 +875,11 @@ impl Engine {
                     dst.push(s.clone());
                 }
             }
+            LayerNormKind::Parallel => {}
         };
+        if let Some(ob) = &self.output_bias {
+            to_pin.push(ob.clone());
+        }
         push_norm(&self.output_norm, &mut to_pin);
 
         for layer in &self.layers {
@@ -857,7 +909,7 @@ impl Engine {
                         PlacementMode::FullRam | PlacementMode::HybridMoeCache
                     ) {
                         match &full.qkv {
-                            QkvWeights::Fused { qkv } => to_pin.push(qkv.clone()),
+                            QkvWeights::Fused { qkv, .. } => to_pin.push(qkv.clone()),
                             QkvWeights::Split { q, k, v, .. } => {
                                 to_pin.push(q.clone());
                                 to_pin.push(k.clone());
@@ -904,6 +956,12 @@ impl Engine {
                 FfnWeights::DenseSplit { gate, up, down } => {
                     if self.plan.mode == PlacementMode::FullRam {
                         to_pin.push(gate.clone());
+                        to_pin.push(up.clone());
+                        to_pin.push(down.clone());
+                    }
+                }
+                FfnWeights::DenseNoGate { up, down } => {
+                    if self.plan.mode == PlacementMode::FullRam {
                         to_pin.push(up.clone());
                         to_pin.push(down.clone());
                     }
@@ -961,25 +1019,61 @@ impl Engine {
         self.pinned_tensors = pinned_count;
 
         // Pre-decode small 1D/conv vectors to f32 once at startup.
-        let out_norm_slot = match &self.output_norm {
-            LayerNormKind::Standard(s) | LayerNormKind::HyperConn(HcMixWeights { norm: s, .. }) => {
-                s.clone()
+        let out_norm = self.output_norm.clone();
+        let mut preload_norm_kind = |nk: &LayerNormKind| -> Result<(), EngineError> {
+            match nk {
+                LayerNormKind::Standard { weight, bias } => {
+                    let w = weight.clone();
+                    let b = bias.clone();
+                    self.preload_norm(&w)?;
+                    if let Some(b) = b {
+                        self.preload_norm(&b)?;
+                    }
+                }
+                LayerNormKind::HyperConn(hc) => {
+                    let w = hc.norm.clone();
+                    self.preload_norm(&w)?;
+                }
+                LayerNormKind::Parallel => {}
             }
+            Ok(())
         };
-        self.preload_norm(&out_norm_slot)?;
+        preload_norm_kind(&out_norm)?;
+        if let Some(ob) = self.output_bias.clone() {
+            self.preload_norm(&ob)?;
+        }
         for l in 0..self.layers.len() {
-            let an = match &self.layers[l].attn_norm {
-                LayerNormKind::Standard(s)
-                | LayerNormKind::HyperConn(HcMixWeights { norm: s, .. }) => s.clone(),
-            };
-            let fn_ = match &self.layers[l].ffn_norm {
-                LayerNormKind::Standard(s)
-                | LayerNormKind::HyperConn(HcMixWeights { norm: s, .. }) => s.clone(),
-            };
-            let pfn = self.layers[l].post_ffn_norm.clone();
-            self.preload_norm(&an)?;
-            self.preload_norm(&fn_)?;
-            if let Some(pfn) = pfn {
+            match &self.layers[l].attn_norm {
+                LayerNormKind::Standard { weight, bias } => {
+                    let w = weight.clone();
+                    let b = bias.clone();
+                    self.preload_norm(&w)?;
+                    if let Some(b) = b {
+                        self.preload_norm(&b)?;
+                    }
+                }
+                LayerNormKind::HyperConn(hc) => {
+                    let w = hc.norm.clone();
+                    self.preload_norm(&w)?;
+                }
+                LayerNormKind::Parallel => {}
+            }
+            match &self.layers[l].ffn_norm {
+                LayerNormKind::Standard { weight, bias } => {
+                    let w = weight.clone();
+                    let b = bias.clone();
+                    self.preload_norm(&w)?;
+                    if let Some(b) = b {
+                        self.preload_norm(&b)?;
+                    }
+                }
+                LayerNormKind::HyperConn(hc) => {
+                    let w = hc.norm.clone();
+                    self.preload_norm(&w)?;
+                }
+                LayerNormKind::Parallel => {}
+            }
+            if let Some(pfn) = self.layers[l].post_ffn_norm.clone() {
                 self.preload_norm(&pfn)?;
             }
             if let Some(ple) = &self.layers[l].ple {
@@ -1030,6 +1124,23 @@ impl Engine {
             dequantize_row(slot.ggml_type, &raw, &mut out)?;
         }
         self.norm_f32_cache.insert(slot.index, out);
+        Ok(())
+    }
+
+    fn add_bias_1d(
+        weights: &WeightStore,
+        bias: Option<&TensorSlot>,
+        dst: &mut [f32],
+    ) -> Result<(), EngineError> {
+        let Some(b) = bias else {
+            return Ok(());
+        };
+        let raw = weights.load_bytes(b)?;
+        let mut b_f32 = vec![0.0f32; b.cols];
+        dequantize_row(b.ggml_type, &raw, &mut b_f32)?;
+        for (d, &bv) in dst.iter_mut().zip(b_f32.iter()) {
+            *d += bv;
+        }
         Ok(())
     }
 
@@ -1391,12 +1502,16 @@ impl Engine {
             }
             let t0 = if prof_on { Some(Instant::now()) } else { None };
             match &self.layers[l].attn_norm {
-                LayerNormKind::Standard(slot) => {
-                    let attn_norm_w = &self.norm_f32_cache[&slot.index];
-                    rmsnorm(
+                LayerNormKind::Standard { weight, bias } => {
+                    let attn_norm_w = &self.norm_f32_cache[&weight.index];
+                    let attn_norm_b = bias
+                        .as_ref()
+                        .map(|b| self.norm_f32_cache[&b.index].as_slice());
+                    apply_norm(
                         &mut self.scratch.xb[..embd],
                         &self.scratch.x,
                         attn_norm_w,
+                        attn_norm_b,
                         eps,
                     )?;
                 }
@@ -1413,6 +1528,9 @@ impl Engine {
                         Some(&mut self.hc_inject_buf),
                     )?;
                 }
+                LayerNormKind::Parallel => {
+                    self.scratch.xb[..embd].copy_from_slice(&self.scratch.x[..embd]);
+                }
             }
             if let Some(t) = t0 {
                 prof.norm_rope_us += t.elapsed().as_micros() as u64;
@@ -1421,7 +1539,7 @@ impl Engine {
             match &self.layers[l].attn {
                 LayerAttn::Full(full) => {
                     match &full.qkv {
-                        QkvWeights::Fused { qkv } => {
+                        QkvWeights::Fused { qkv, bias } => {
                             let tl = if prof_on { Some(Instant::now()) } else { None };
                             let w = self.weights.load_bytes(qkv)?;
                             if let Some(t) = tl {
@@ -1441,6 +1559,13 @@ impl Engine {
                             if let Some(t) = tm {
                                 prof.qkv_us += t.elapsed().as_micros() as u64;
                             }
+                            let qkv_bias = bias.clone();
+                            let qkv_rows = qkv.rows;
+                            Self::add_bias_1d(
+                                &self.weights,
+                                qkv_bias.as_ref(),
+                                &mut self.fused_qkv_buf[..qkv_rows],
+                            )?;
                             self.scratch.q.copy_from_slice(&self.fused_qkv_buf[..q_dim]);
                             self.scratch
                                 .k
@@ -1584,19 +1709,16 @@ impl Engine {
                         self.config.neox_rope,
                     )?;
 
-                    let k_off = pos * kv_dim;
-                    self.k_cache[l][k_off..k_off + kv_dim].copy_from_slice(&self.scratch.k);
-                    self.v_cache[l][k_off..k_off + kv_dim].copy_from_slice(&self.scratch.v);
+                    self.kv_caches[l].push_token(pos, &self.scratch.k, &self.scratch.v)?;
                     if let Some(t) = tr {
                         prof.norm_rope_us += t.elapsed().as_micros() as u64;
                     }
 
                     let ta = if prof_on { Some(Instant::now()) } else { None };
-                    attention_gqa(
+                    attention_gqa_sealkv(
                         &mut self.scratch.xb[..q_dim],
                         &self.scratch.q,
-                        &self.k_cache[l],
-                        &self.v_cache[l],
+                        &self.kv_caches[l],
                         &mut self.scratch.att,
                         pos,
                         self.config.head_count,
@@ -1631,6 +1753,12 @@ impl Engine {
                         &mut self.scratch.xb2,
                         threads,
                         simd,
+                    )?;
+                    let out_bias = full.output_bias.clone();
+                    Self::add_bias_1d(
+                        &self.weights,
+                        out_bias.as_ref(),
+                        &mut self.scratch.xb2[..embd],
                     )?;
                     if let Some(t) = tw {
                         prof.wo_us += t.elapsed().as_micros() as u64;
@@ -1790,12 +1918,16 @@ impl Engine {
             // FFN block
             let tn = if prof_on { Some(Instant::now()) } else { None };
             match &self.layers[l].ffn_norm {
-                LayerNormKind::Standard(slot) => {
-                    let ffn_norm_w = &self.norm_f32_cache[&slot.index];
-                    rmsnorm(
+                LayerNormKind::Standard { weight, bias } => {
+                    let ffn_norm_w = &self.norm_f32_cache[&weight.index];
+                    let ffn_norm_b = bias
+                        .as_ref()
+                        .map(|b| self.norm_f32_cache[&b.index].as_slice());
+                    apply_norm(
                         &mut self.scratch.xb[..embd],
                         &self.scratch.x,
                         ffn_norm_w,
+                        ffn_norm_b,
                         eps,
                     )?;
                 }
@@ -1811,6 +1943,15 @@ impl Engine {
                         &mut self.scratch.xb[..embd],
                         Some(&mut self.hc_inject_buf),
                     )?;
+                }
+                LayerNormKind::Parallel => {
+                    if let LayerNormKind::Standard { weight, bias } = &self.layers[l].attn_norm {
+                        let w = &self.norm_f32_cache[&weight.index];
+                        let b = bias
+                            .as_ref()
+                            .map(|b| self.norm_f32_cache[&b.index].as_slice());
+                        apply_norm(&mut self.scratch.xb[..embd], &self.scratch.x, w, b, eps)?;
+                    }
                 }
             }
             if let Some(t) = tn {
@@ -1876,6 +2017,33 @@ impl Engine {
                     if is_hc {
                         unreachable!("DenseFused is not used with Hyper-Connections");
                     }
+                }
+                FfnWeights::DenseNoGate { up, down } => {
+                    let ffn_dim = down.cols;
+                    let w_u = self.weights.load_bytes(up)?;
+                    mat_vec_mul(
+                        up.ggml_type,
+                        &w_u,
+                        up.rows,
+                        up.cols,
+                        &self.scratch.xb[..embd],
+                        &mut self.scratch.hb[..ffn_dim],
+                        threads,
+                        simd,
+                    )?;
+                    apply_nongated_act(&mut self.scratch.hb[..ffn_dim], self.config.ffn_activation);
+                    let w_down = self.weights.load_bytes(down)?;
+                    mat_vec_mul(
+                        down.ggml_type,
+                        &w_down,
+                        down.rows,
+                        down.cols,
+                        &self.scratch.hb[..ffn_dim],
+                        &mut self.scratch.xb2[..embd],
+                        threads,
+                        simd,
+                    )?;
+                    add_inplace(&mut self.scratch.x[..embd], &self.scratch.xb2[..embd]);
                 }
                 FfnWeights::DenseSplit { gate, up, down } => {
                     let ffn_dim = down.cols;
@@ -2077,12 +2245,16 @@ impl Engine {
 
         let to = if prof_on { Some(Instant::now()) } else { None };
         match &self.output_norm {
-            LayerNormKind::Standard(slot) => {
-                let out_norm_w = &self.norm_f32_cache[&slot.index];
-                rmsnorm(
+            LayerNormKind::Standard { weight, bias } => {
+                let out_norm_w = &self.norm_f32_cache[&weight.index];
+                let out_norm_b = bias
+                    .as_ref()
+                    .map(|b| self.norm_f32_cache[&b.index].as_slice());
+                apply_norm(
                     &mut self.scratch.xb[..embd],
                     &self.scratch.x,
                     out_norm_w,
+                    out_norm_b,
                     eps,
                 )?;
             }
@@ -2099,6 +2271,9 @@ impl Engine {
                     None,
                 )?;
             }
+            LayerNormKind::Parallel => {
+                self.scratch.xb[..embd].copy_from_slice(&self.scratch.x[..embd]);
+            }
         }
 
         let out_w = self.weights.load_bytes(&self.output)?;
@@ -2112,6 +2287,12 @@ impl Engine {
             threads,
             simd,
         )?;
+        Self::add_bias_1d(
+            &self.weights,
+            self.output_bias.as_ref(),
+            &mut self.scratch.logits,
+        )?;
+        apply_final_logit_softcap(&mut self.scratch.logits, self.config.final_logit_softcap);
         if let Some(t) = to {
             prof.out_us += t.elapsed().as_micros() as u64;
             prof.print("decode", 1);
@@ -2223,7 +2404,10 @@ impl Engine {
             }
             let tn = if prof_on { Some(Instant::now()) } else { None };
             match &self.layers[l].attn_norm {
-                LayerNormKind::Standard(slot) => {
+                LayerNormKind::Standard {
+                    weight: slot,
+                    bias: _,
+                } => {
                     let attn_norm_w = &self.norm_f32_cache[&slot.index];
                     rmsnorm_batch(
                         &mut self.batch.xb,
@@ -2250,6 +2434,9 @@ impl Engine {
                         )?;
                     }
                 }
+                LayerNormKind::Parallel => {
+                    self.batch.xb[..batch * embd].copy_from_slice(&self.batch.x[..batch * embd]);
+                }
             }
             if let Some(t) = tn {
                 prof.norm_rope_us += t.elapsed().as_micros() as u64;
@@ -2258,7 +2445,7 @@ impl Engine {
             match &self.layers[l].attn {
                 LayerAttn::Full(full) => {
                     match &full.qkv {
-                        QkvWeights::Fused { qkv } => {
+                        QkvWeights::Fused { qkv, bias: _ } => {
                             let tl = if prof_on { Some(Instant::now()) } else { None };
                             let w = self.weights.load_bytes(qkv)?;
                             if let Some(t) = tl {
@@ -2451,11 +2638,11 @@ impl Engine {
                             self.rope_factors.as_deref(),
                             self.config.neox_rope,
                         )?;
-                        let k_off = (start_pos + b) * kv_dim;
-                        self.k_cache[l][k_off..k_off + kv_dim]
-                            .copy_from_slice(&self.batch.k[b * kv_dim..(b + 1) * kv_dim]);
-                        self.v_cache[l][k_off..k_off + kv_dim]
-                            .copy_from_slice(&self.batch.v[b * kv_dim..(b + 1) * kv_dim]);
+                        self.kv_caches[l].push_token(
+                            start_pos + b,
+                            &self.batch.k[b * kv_dim..(b + 1) * kv_dim],
+                            &self.batch.v[b * kv_dim..(b + 1) * kv_dim],
+                        )?;
                     }
                     if let Some(t) = tr {
                         prof.norm_rope_us += t.elapsed().as_micros() as u64;
@@ -2463,11 +2650,15 @@ impl Engine {
 
                     let ta = if prof_on { Some(Instant::now()) } else { None };
                     if let Some((_, branch_parents)) = tree_mask {
+                        let steps = start_pos + batch;
+                        let mut k_mat = vec![0.0f32; steps * kv_dim];
+                        let mut v_mat = vec![0.0f32; steps * kv_dim];
+                        self.kv_caches[l].materialize_prefix(steps, &mut k_mat, &mut v_mat);
                         attention_gqa_batch_masked(
                             &mut self.batch.att_out,
                             &self.batch.q,
-                            &self.k_cache[l],
-                            &self.v_cache[l],
+                            &k_mat,
+                            &v_mat,
                             start_pos,
                             branch_parents,
                             self.config.head_count,
@@ -2476,11 +2667,10 @@ impl Engine {
                             threads,
                         )?;
                     } else {
-                        attention_gqa_batch(
+                        attention_gqa_sealkv_batch(
                             &mut self.batch.att_out,
                             &self.batch.q,
-                            &self.k_cache[l],
-                            &self.v_cache[l],
+                            &self.kv_caches[l],
                             start_pos,
                             batch,
                             self.config.head_count,
@@ -2700,7 +2890,10 @@ impl Engine {
 
             let tn = if prof_on { Some(Instant::now()) } else { None };
             match &self.layers[l].ffn_norm {
-                LayerNormKind::Standard(slot) => {
+                LayerNormKind::Standard {
+                    weight: slot,
+                    bias: _,
+                } => {
                     let ffn_norm_w = &self.norm_f32_cache[&slot.index];
                     rmsnorm_batch(
                         &mut self.batch.xb,
@@ -2726,6 +2919,9 @@ impl Engine {
                             Some(&mut self.batch.hc_inject[b * hc..(b + 1) * hc]),
                         )?;
                     }
+                }
+                LayerNormKind::Parallel => {
+                    self.batch.xb[..batch * embd].copy_from_slice(&self.batch.x[..batch * embd]);
                 }
             }
             if let Some(t) = tn {
@@ -2787,6 +2983,41 @@ impl Engine {
                     if let Some(t) = td {
                         prof.ffn_down_us += t.elapsed().as_micros() as u64;
                     }
+                    add_inplace(
+                        &mut self.batch.x[..batch * embd],
+                        &self.batch.xb2[..batch * embd],
+                    );
+                }
+                FfnWeights::DenseNoGate { up, down } => {
+                    let ffn_dim = down.cols;
+                    let w_u = self.weights.load_bytes(up)?;
+                    mat_mat_mul(
+                        up.ggml_type,
+                        &w_u,
+                        up.rows,
+                        up.cols,
+                        &self.batch.xb[..batch * embd],
+                        &mut self.batch.hb[..batch * ffn_dim],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
+                    for v in &mut self.batch.hb[..batch * ffn_dim] {
+                        let x = *v;
+                        *v = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh());
+                    }
+                    let w_down = self.weights.load_bytes(down)?;
+                    mat_mat_mul(
+                        down.ggml_type,
+                        &w_down,
+                        down.rows,
+                        down.cols,
+                        &self.batch.hb[..batch * ffn_dim],
+                        &mut self.batch.xb2[..batch * embd],
+                        batch,
+                        threads,
+                        simd,
+                    )?;
                     add_inplace(
                         &mut self.batch.x[..batch * embd],
                         &self.batch.xb2[..batch * embd],
@@ -3032,7 +3263,10 @@ impl Engine {
         if last_token_logits_only {
             let last_b = batch - 1;
             match &self.output_norm {
-                LayerNormKind::Standard(slot) => {
+                LayerNormKind::Standard {
+                    weight: slot,
+                    bias: _,
+                } => {
                     let out_norm_w = &self.norm_f32_cache[&slot.index];
                     rmsnorm(
                         &mut self.scratch.xb[..embd],
@@ -3054,6 +3288,10 @@ impl Engine {
                         None,
                     )?;
                 }
+                LayerNormKind::Parallel => {
+                    self.scratch.xb[..embd]
+                        .copy_from_slice(&self.batch.x[last_b * embd..(last_b + 1) * embd]);
+                }
             }
             let out_w = self.weights.load_bytes(&self.output)?;
             mat_vec_mul(
@@ -3074,7 +3312,10 @@ impl Engine {
         }
 
         match &self.output_norm {
-            LayerNormKind::Standard(slot) => {
+            LayerNormKind::Standard {
+                weight: slot,
+                bias: _,
+            } => {
                 let out_norm_w = &self.norm_f32_cache[&slot.index];
                 for b in 0..batch {
                     rmsnorm(
@@ -3099,6 +3340,9 @@ impl Engine {
                         None,
                     )?;
                 }
+            }
+            LayerNormKind::Parallel => {
+                self.batch.xb[..batch * embd].copy_from_slice(&self.batch.x[..batch * embd]);
             }
         }
 
@@ -3321,6 +3565,9 @@ impl Engine {
                 // Roll back draft KV cache to match the accepted target prefix.
                 let unaccepted = draft_tokens.len().saturating_sub(accepted);
                 draft.kv_pos = draft.kv_pos.saturating_sub(unaccepted);
+                for kv in &mut draft.kv_caches {
+                    kv.truncate(draft.kv_pos);
+                }
                 let target_hist_len = self.token_history.len();
                 if draft.token_history.len() > target_hist_len {
                     draft.token_history.truncate(target_hist_len);
@@ -3391,6 +3638,9 @@ fn apply_partial_rope(
     factors: Option<&[f32]>,
     neox_style: bool,
 ) -> Result<(), EngineError> {
+    if rope_dim == 0 {
+        return Ok(());
+    }
     if rope_dim >= head_dim {
         rope_inplace_ext(
             vec,
@@ -3420,6 +3670,71 @@ fn apply_partial_rope(
         )?;
     }
     Ok(())
+}
+
+#[inline]
+fn gelu_f32(x: f32) -> f32 {
+    0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+fn apply_norm(
+    dst: &mut [f32],
+    src: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    eps: f32,
+) -> Result<(), EngineError> {
+    let Some(b) = bias else {
+        rmsnorm(dst, src, weight, eps)?;
+        return Ok(());
+    };
+    let n = src.len();
+    let mean = src.iter().sum::<f32>() / (n.max(1) as f32);
+    let var = src.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / (n.max(1) as f32);
+    let inv = 1.0 / (var + eps).sqrt();
+    for i in 0..n {
+        dst[i] = ((src[i] - mean) * inv) * weight[i] + b[i];
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn apply_gated_act(gate: &mut [f32], up: &[f32], act: FfnActivation) -> Result<(), EngineError> {
+    match act {
+        FfnActivation::Silu => {
+            swiglu_inplace(gate, up)?;
+        }
+        FfnActivation::Gelu => {
+            for (g, &u) in gate.iter_mut().zip(up.iter()) {
+                *g = gelu_f32(*g) * u;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_nongated_act(x: &mut [f32], act: FfnActivation) {
+    match act {
+        FfnActivation::Silu => {
+            for v in x.iter_mut() {
+                *v = silu_f32(*v);
+            }
+        }
+        FfnActivation::Gelu => {
+            for v in x.iter_mut() {
+                *v = gelu_f32(*v);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn apply_final_logit_softcap(logits: &mut [f32], cap: f32) {
+    if cap > 0.0 {
+        for v in logits.iter_mut() {
+            *v = cap * (*v / cap).tanh();
+        }
+    }
 }
 
 #[inline]
