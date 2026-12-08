@@ -1984,9 +1984,10 @@ impl Engine {
                     self.scratch.hb[..ffn_dim].copy_from_slice(&self.fused_ffn_buf[..ffn_dim]);
                     self.scratch.hb2[..ffn_dim]
                         .copy_from_slice(&self.fused_ffn_buf[ffn_dim..2 * ffn_dim]);
-                    swiglu_inplace(
+                    apply_gated_act(
                         &mut self.scratch.hb[..ffn_dim],
                         &self.scratch.hb2[..ffn_dim],
+                        self.config.ffn_activation,
                     )?;
                     if let Some(t) = ts {
                         prof.swiglu_us += t.elapsed().as_micros() as u64;
@@ -2069,9 +2070,10 @@ impl Engine {
                         threads,
                         simd,
                     )?;
-                    swiglu_inplace(
+                    apply_gated_act(
                         &mut self.scratch.hb[..ffn_dim],
                         &self.scratch.hb2[..ffn_dim],
+                        self.config.ffn_activation,
                     )?;
 
                     let w_down = self.weights.load_bytes(down)?;
@@ -3263,15 +3265,16 @@ impl Engine {
         if last_token_logits_only {
             let last_b = batch - 1;
             match &self.output_norm {
-                LayerNormKind::Standard {
-                    weight: slot,
-                    bias: _,
-                } => {
-                    let out_norm_w = &self.norm_f32_cache[&slot.index];
-                    rmsnorm(
+                LayerNormKind::Standard { weight, bias } => {
+                    let out_norm_w = &self.norm_f32_cache[&weight.index];
+                    let out_norm_b = bias
+                        .as_ref()
+                        .map(|b| self.norm_f32_cache[&b.index].as_slice());
+                    apply_norm(
                         &mut self.scratch.xb[..embd],
                         &self.batch.x[last_b * embd..(last_b + 1) * embd],
                         out_norm_w,
+                        out_norm_b,
                         eps,
                     )?;
                 }
@@ -3304,6 +3307,12 @@ impl Engine {
                 threads,
                 simd,
             )?;
+            Self::add_bias_1d(
+                &self.weights,
+                self.output_bias.as_ref(),
+                &mut self.scratch.logits,
+            )?;
+            apply_final_logit_softcap(&mut self.scratch.logits, self.config.final_logit_softcap);
             if let Some(t) = to {
                 prof.out_us += t.elapsed().as_micros() as u64;
                 prof.print("prefill", batch);
@@ -3312,16 +3321,17 @@ impl Engine {
         }
 
         match &self.output_norm {
-            LayerNormKind::Standard {
-                weight: slot,
-                bias: _,
-            } => {
-                let out_norm_w = &self.norm_f32_cache[&slot.index];
+            LayerNormKind::Standard { weight, bias } => {
+                let out_norm_w = &self.norm_f32_cache[&weight.index];
+                let out_norm_b = bias
+                    .as_ref()
+                    .map(|b| self.norm_f32_cache[&b.index].as_slice());
                 for b in 0..batch {
-                    rmsnorm(
+                    apply_norm(
                         &mut self.batch.xb[b * embd..(b + 1) * embd],
                         &self.batch.x[b * embd..(b + 1) * embd],
                         out_norm_w,
+                        out_norm_b,
                         eps,
                     )?;
                 }

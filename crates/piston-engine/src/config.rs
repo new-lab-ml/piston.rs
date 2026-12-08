@@ -2,6 +2,13 @@ use piston_gguf::{GgufFile, MetadataValue};
 
 use crate::error::EngineError;
 
+/// Activation function used in feed-forward layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfnActivation {
+    Silu,
+    Gelu,
+}
+
 /// Architecture-agnostic transformer configuration parsed from GGUF metadata.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -27,6 +34,8 @@ pub struct ModelConfig {
     pub embed_scale: f32,
     pub attn_logit_softcap: f32,
     pub final_logit_softcap: f32,
+    pub ffn_activation: FfnActivation,
+    pub sliding_window: usize,
     pub ssm_d_conv: usize,
     pub ssm_d_inner: usize,
     pub ssm_d_state: usize,
@@ -146,7 +155,9 @@ impl ModelConfig {
         let rope_orig_context_length = get_u64("rope.scaling.original_context_length")
             .map(|v| v as usize)
             .unwrap_or(context_length);
-        let rms_norm_eps = get_f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-5);
+        let rms_norm_eps = get_f32("attention.layer_norm_rms_epsilon")
+            .or_else(|| get_f32("attention.layer_norm_epsilon"))
+            .unwrap_or(1e-5);
 
         let vocab_size = gguf
             .metadata
@@ -163,9 +174,12 @@ impl ModelConfig {
         let expert_count = get_u64("expert_count").unwrap_or(0) as usize;
         let expert_used_count = get_u64("expert_used_count").unwrap_or(0) as usize;
 
-        // NeoX / split-half RoPE is used by Qwen/Phi/Gemma/GPT-NeoX families,
-        // whereas classic LLaMA uses interleaved pairs.
-        let neox_rope = !matches!(arch.as_str(), "llama" | "mistral");
+        // NeoX / split-half RoPE is used by Qwen/Phi/Gemma/GPT-NeoX/Falcon/StarCoder2,
+        // whereas classic LLaMA/Mistral/InternLM2/Baichuan use interleaved pairs.
+        let neox_rope = !matches!(
+            arch.as_str(),
+            "llama" | "mistral" | "internlm2" | "baichuan"
+        );
 
         let embed_scale = if matches!(arch.as_str(), "gemma" | "gemma2" | "gemma3" | "gemma3n") {
             (embedding_length as f32).sqrt()
@@ -174,6 +188,15 @@ impl ModelConfig {
         };
         let attn_logit_softcap = get_f32("attn_logit_softcap").unwrap_or(0.0);
         let final_logit_softcap = get_f32("final_logit_softcap").unwrap_or(0.0);
+        let ffn_activation = if matches!(
+            arch.as_str(),
+            "gemma" | "gemma2" | "gemma3" | "gemma3n" | "phi2" | "gpt2" | "falcon" | "starcoder2"
+        ) {
+            FfnActivation::Gelu
+        } else {
+            FfnActivation::Silu
+        };
+        let sliding_window = get_u64("attention.sliding_window").unwrap_or(0) as usize;
 
         let ssm_d_conv = get_u64("ssm.conv_kernel").unwrap_or(0) as usize;
         let ssm_d_inner = get_u64("ssm.inner_size").unwrap_or(0) as usize;
@@ -252,6 +275,8 @@ impl ModelConfig {
             embed_scale,
             attn_logit_softcap,
             final_logit_softcap,
+            ffn_activation,
+            sliding_window,
             ssm_d_conv,
             ssm_d_inner,
             ssm_d_state,
