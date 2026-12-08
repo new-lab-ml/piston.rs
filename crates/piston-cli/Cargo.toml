@@ -17,3 +17,5 @@ piston-engine.workspace = true
 piston-gguf.workspace = true
 piston-hw.workspace = true
 piston-i18n.workspace = true
+piston-server.workspace = true
+tokio.workspace = true

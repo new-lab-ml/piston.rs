@@ -176,6 +176,19 @@ pub enum Commands {
         #[arg(long)]
         draft: Option<String>,
     },
+    /// Start an OpenAI-compatible HTTP API server on localhost (127.0.0.1)
+    #[command(visible_alias = "serve")]
+    Server {
+        /// Model alias(es) from DB or path(s) to .gguf files (if omitted, serves all models from DB)
+        #[arg(short = 'm', long = "model", value_delimiter = ',', action = ArgAction::Append)]
+        models: Vec<String>,
+        /// Port to listen on (localhost only)
+        #[arg(short = 'p', long, default_value_t = 8080)]
+        port: u16,
+        /// Override worker thread count
+        #[arg(short = 't', long)]
+        threads: Option<usize>,
+    },
 }
 
 #[cfg(test)]
@@ -257,6 +270,49 @@ mod tests {
         match rm.command {
             Commands::Rm { alias } => assert_eq!(alias, "phi4"),
             _ => panic!("expected Rm command"),
+        }
+    }
+
+    #[test]
+    fn parses_server_command() {
+        let default_srv = Cli::try_parse_from(["piston", "server"]).unwrap();
+        match default_srv.command {
+            Commands::Server {
+                models,
+                port,
+                threads,
+            } => {
+                assert!(models.is_empty());
+                assert_eq!(port, 8080);
+                assert_eq!(threads, None);
+            }
+            _ => panic!("expected Server command"),
+        }
+
+        let with_models = Cli::try_parse_from([
+            "piston",
+            "server",
+            "-m",
+            "phi4,qwen",
+            "-m",
+            "models/llama.gguf",
+            "-p",
+            "9000",
+            "-t",
+            "4",
+        ])
+        .unwrap();
+        match with_models.command {
+            Commands::Server {
+                models,
+                port,
+                threads,
+            } => {
+                assert_eq!(models, vec!["phi4", "qwen", "models/llama.gguf"]);
+                assert_eq!(port, 9000);
+                assert_eq!(threads, Some(4));
+            }
+            _ => panic!("expected Server command"),
         }
     }
 }

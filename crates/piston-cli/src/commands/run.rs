@@ -5,13 +5,14 @@ use anyhow::{Context, Result};
 use piston_engine::{Engine, SamplerConfig};
 use piston_hw::{PlacementMode, format_bytes};
 use piston_i18n::Lang;
+use piston_server::reasoning::{ParsedSegment, ReasoningStreamParser};
 
 pub struct RunOptions<'a> {
     pub path: &'a Path,
     pub draft_path: Option<&'a Path>,
     pub prompt: Option<&'a str>,
     pub system_prompt: Option<&'a str>,
-    pub max_tokens: usize,
+    pub max_tokens: Option<usize>,
     pub sampler: SamplerConfig,
     pub threads: Option<usize>,
     pub lang: Lang,
@@ -155,7 +156,7 @@ pub fn run(opts: RunOptions<'_>) -> Result<()> {
             }
             continue;
         }
-        run_turn(
+        if let Err(err) = run_turn(
             &mut engine,
             draft_engine.as_mut(),
             system_prompt,
@@ -163,10 +164,54 @@ pub fn run(opts: RunOptions<'_>) -> Result<()> {
             max_tokens,
             sampler,
             lang,
-        )?;
+        ) {
+            eprintln!(
+                "{}: {}",
+                lang.tr("Ошибка генерации", "Generation error"),
+                crate::format_error(&err, lang)
+            );
+        }
     }
 
     Ok(())
+}
+
+fn emit_segments(
+    segments: Vec<ParsedSegment>,
+    is_tty: bool,
+    lang: Lang,
+    in_reasoning: &mut bool,
+    saw_reasoning: &mut bool,
+) {
+    for seg in segments {
+        match seg {
+            ParsedSegment::Reasoning(text) => {
+                if !*saw_reasoning {
+                    *saw_reasoning = true;
+                    *in_reasoning = true;
+                    if is_tty {
+                        println!("\x1b[90m[{}]", lang.tr("Размышления", "Thinking"));
+                    } else {
+                        println!("[{}]", lang.tr("Размышления", "Thinking"));
+                    }
+                }
+                print!("{text}");
+                let _ = io::stdout().flush();
+            }
+            ParsedSegment::Content(text) => {
+                if *in_reasoning {
+                    *in_reasoning = false;
+                    if is_tty {
+                        print!("\x1b[0m\n[{}]\n", lang.tr("Ответ", "Answer"));
+                    } else {
+                        print!("\n[{}]\n", lang.tr("Ответ", "Answer"));
+                    }
+                }
+                print!("{text}");
+                let _ = io::stdout().flush();
+            }
+        }
+    }
 }
 
 fn run_turn(
@@ -174,16 +219,32 @@ fn run_turn(
     draft_engine: Option<&mut Engine>,
     system_prompt: Option<&str>,
     user_text: &str,
-    max_tokens: usize,
+    max_tokens: Option<usize>,
     sampler: SamplerConfig,
     lang: Lang,
 ) -> Result<()> {
     let formatted = format_chat_prompt(engine, system_prompt, user_text);
+    let effective_max = max_tokens.unwrap_or_else(|| {
+        engine
+            .max_context_tokens()
+            .saturating_sub(engine.context_used())
+            .max(1)
+    });
+    let is_tty = io::stdout().is_terminal();
+    let mut parser = ReasoningStreamParser::new();
+    let mut in_reasoning = false;
+    let mut saw_reasoning = false;
+
     let stats =
-        engine.generate_with_draft(&formatted, max_tokens, sampler, draft_engine, |chunk| {
-            print!("{chunk}");
-            let _ = io::stdout().flush();
+        engine.generate_with_draft(&formatted, effective_max, sampler, draft_engine, |chunk| {
+            let segs = parser.push(chunk);
+            emit_segments(segs, is_tty, lang, &mut in_reasoning, &mut saw_reasoning);
         })?;
+    let tail = parser.finish();
+    emit_segments(tail, is_tty, lang, &mut in_reasoning, &mut saw_reasoning);
+    if in_reasoning && is_tty {
+        print!("\x1b[0m");
+    }
     println!();
 
     let ttft_str = if stats.ttft_ms < 1000.0 {

@@ -4,13 +4,80 @@ mod commands;
 use anyhow::Result;
 use clap::Parser;
 use piston_db::ModelParams;
+use piston_engine::EngineError;
+use piston_i18n::Lang;
 
 use args::{Cli, Commands};
 
-fn main() -> Result<()> {
+fn main() {
     let cli = Cli::parse();
     let lang = cli.lang.resolve();
+    if let Err(err) = dispatch(cli, lang) {
+        eprintln!(
+            "{}: {}",
+            lang.tr("Ошибка", "Error"),
+            format_error(&err, lang)
+        );
+        std::process::exit(1);
+    }
+}
 
+pub(crate) fn format_error(err: &anyhow::Error, lang: Lang) -> String {
+    if let Some(engine_err) = err.chain().find_map(|e| e.downcast_ref::<EngineError>()) {
+        let detail = match engine_err {
+            EngineError::UnsupportedArchitecture { arch, reason } => format!(
+                "{} '{arch}': {reason}",
+                lang.tr("архитектура не поддерживается", "unsupported architecture")
+            ),
+            EngineError::UnsupportedQuantType { tensor, ty } => format!(
+                "{} {ty} {} '{tensor}'",
+                lang.tr(
+                    "неподдерживаемый тип квантизации",
+                    "unsupported quantization type"
+                ),
+                lang.tr("для тензора", "for tensor")
+            ),
+            EngineError::MissingTensor(name) => format!(
+                "{}: {name}",
+                lang.tr("отсутствует обязательный тензор", "missing required tensor")
+            ),
+            EngineError::MissingMetadata(key) => format!(
+                "{}: {key}",
+                lang.tr(
+                    "отсутствует ключ метаданных GGUF",
+                    "missing GGUF metadata key"
+                )
+            ),
+            EngineError::InvalidTensorShape {
+                tensor,
+                expected,
+                actual,
+            } => format!(
+                "{} '{tensor}': {} {expected}, {} {actual:?}",
+                lang.tr("некорректная форма тензора", "invalid tensor shape"),
+                lang.tr("ожидалось", "expected"),
+                lang.tr("получено", "got")
+            ),
+            EngineError::ContextExceeded { used, limit } => format!(
+                "{} ({used}/{limit}). {}",
+                lang.tr("контекстное окно заполнено", "context window full"),
+                lang.tr("Используйте /reset для очистки", "Use /reset to clear")
+            ),
+            EngineError::EmptyPrompt => lang
+                .tr("промпт не содержит токенов", "prompt produced no tokens")
+                .to_string(),
+            _ => engine_err.to_string(),
+        };
+        let top = err.to_string();
+        if top != engine_err.to_string() {
+            return format!("{top} ({detail})");
+        }
+        return detail;
+    }
+    format!("{err:#}")
+}
+
+fn dispatch(cli: Cli, lang: Lang) -> Result<()> {
     match cli.command {
         Commands::Hw => {
             commands::hw::run(lang);
@@ -129,9 +196,7 @@ fn main() -> Result<()> {
                     .unwrap_or(defaults.repeat_penalty),
                 seed,
             };
-            let effective_max_tokens = max_tokens
-                .or_else(|| saved.and_then(|p| p.max_tokens))
-                .unwrap_or(256);
+            let effective_max_tokens = max_tokens.or_else(|| saved.and_then(|p| p.max_tokens));
             let effective_threads = threads.or_else(|| saved.and_then(|p| p.threads));
             let system_prompt = resolved
                 .model
@@ -149,5 +214,10 @@ fn main() -> Result<()> {
                 lang,
             })
         }
+        Commands::Server {
+            models,
+            port,
+            threads,
+        } => commands::server::run(models, port, threads, lang),
     }
 }
