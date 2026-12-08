@@ -34,4 +34,7 @@ pub enum GgufError {
         end: u64,
         file_len: usize,
     },
+
+    #[error("tensor payload is not in memory (opened without mmap; use piston-io WeightSource)")]
+    PayloadNotInMemory,
 }

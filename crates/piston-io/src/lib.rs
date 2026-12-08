@@ -1,12 +1,16 @@
-//! High-speed tensor weight I/O (positional disk reads, mmap, and background prefetch).
+//! High-speed tensor weight I/O (Direct I/O, `io_uring`, managed buffer pool, and background prefetch).
 
+pub mod aligned;
 pub mod error;
+pub mod pool;
 pub mod prefetcher;
 pub mod source;
 
+pub use aligned::{AlignedBuf, DIRECT_IO_ALIGN};
 pub use error::IoError;
+pub use pool::{BufferPool, BufferPoolStats, PooledBuf};
 pub use prefetcher::{PrefetchHandle, Prefetcher};
-pub use source::{DiskWeightSource, MmapWeightSource, TensorRegion, WeightSource};
+pub use source::{DirectWeightSource, DiskWeightSource, TensorRegion, WeightSource};
 
 #[cfg(test)]
 mod tests {
@@ -61,6 +65,47 @@ mod tests {
         let prefetched = handle.wait().unwrap();
         assert_eq!(prefetched, direct);
         assert_eq!(source.bytes_read(), 128);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn direct_weight_source_and_buffer_pool_handle_unaligned_and_batch_reads() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("piston_direct_io_test_{}.bin", std::process::id()));
+        // 20 KiB payload (not a multiple of 4096 at the end if we trim, let's make it 19000 bytes).
+        let payload: Vec<u8> = (0..19_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let pool = BufferPool::new(1024 * 1024);
+        let source = DirectWeightSource::open(&path, Arc::clone(&pool)).unwrap();
+
+        // Unaligned region crossing 4096-byte boundary.
+        let r1 = TensorRegion {
+            file_offset: 4000,
+            len: 300,
+        };
+        let r2 = TensorRegion {
+            file_offset: 18_500,
+            len: 500,
+        };
+
+        let mut b1 = vec![0u8; r1.len];
+        let mut b2 = vec![0u8; r2.len];
+        source
+            .read_batch_into(&mut [(r1, &mut b1), (r2, &mut b2)])
+            .unwrap();
+
+        assert_eq!(&b1[..], &payload[4000..4300]);
+        assert_eq!(&b2[..], &payload[18_500..19_000]);
+
+        // Second read should reuse pooled buffers without new allocations.
+        let stats_after_first = pool.stats();
+        let mut b3 = vec![0u8; r1.len];
+        source.read_region_into(r1, &mut b3).unwrap();
+        assert_eq!(&b3[..], &payload[4000..4300]);
+        let stats_after_second = pool.stats();
+        assert!(stats_after_second.reuses > stats_after_first.reuses);
 
         let _ = std::fs::remove_file(&path);
     }

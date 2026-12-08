@@ -25,4 +25,7 @@ pub enum IoError {
 
     #[error("prefetch worker channel disconnected")]
     PrefetchDisconnected,
+
+    #[error("failed to allocate {bytes} bytes aligned to {align} bytes")]
+    AllocationFailed { bytes: usize, align: usize },
 }

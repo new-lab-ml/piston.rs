@@ -56,6 +56,7 @@ impl CacheStats {
 
 struct DynamicEntry {
     bytes: Arc<[u8]>,
+    hits: u32,
     last_used_tick: u64,
 }
 
@@ -78,12 +79,12 @@ impl CacheInner {
             return false;
         }
         while self.dynamic_bytes.saturating_add(incoming) > dynamic_budget {
-            let lru_key = self
+            let lfu_lru_key = self
                 .dynamic
                 .iter()
-                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .min_by_key(|(_, entry)| (entry.hits, entry.last_used_tick))
                 .map(|(k, _)| *k);
-            match lru_key {
+            match lfu_lru_key {
                 Some(key) => {
                     if let Some(removed) = self.dynamic.remove(&key) {
                         self.dynamic_bytes = self
@@ -182,8 +183,15 @@ impl WeightCache {
             }
             guard.tick = guard.tick.saturating_add(1);
             let tick = guard.tick;
+            // Periodic frequency decay every 4096 accesses so hot-expert set adapts over time.
+            if tick.is_multiple_of(4096) {
+                for e in guard.dynamic.values_mut() {
+                    e.hits /= 2;
+                }
+            }
             if let Some(entry) = guard.dynamic.get_mut(&key) {
                 entry.last_used_tick = tick;
+                entry.hits = entry.hits.saturating_add(1);
                 let cloned = Arc::clone(&entry.bytes);
                 guard.hits = guard.hits.saturating_add(1);
                 return Ok(cloned);
@@ -208,6 +216,7 @@ impl WeightCache {
                 key,
                 DynamicEntry {
                     bytes: Arc::clone(&loaded),
+                    hits: 0,
                     last_used_tick: tick,
                 },
             );
@@ -376,5 +385,40 @@ mod tests {
         let stats = cache.stats();
         assert!(stats.used_bytes() <= 512);
         assert!(stats.hit_rate() > 0.5);
+    }
+
+    #[test]
+    fn hot_experts_are_retained_over_cold_ones() {
+        let source = MemSource::new(1024);
+        // Budget fits 2 experts of 100 bytes each.
+        let cache = WeightCache::new(200);
+        let reg = |i: usize| TensorRegion {
+            file_offset: (i * 100) as u64,
+            len: 100,
+        };
+
+        // Load expert 0 and hit it 3 times (hot expert).
+        cache
+            .get_or_load(WeightKey::expert(0, 0), reg(0), &source)
+            .unwrap();
+        for _ in 0..3 {
+            cache
+                .get_or_load(WeightKey::expert(0, 0), reg(0), &source)
+                .unwrap();
+        }
+        // Load cold expert 1 (0 extra hits, newer tick than expert 0's initial insert).
+        cache
+            .get_or_load(WeightKey::expert(0, 1), reg(1), &source)
+            .unwrap();
+        // Load expert 2 -> must evict cold expert 1, keeping hot expert 0.
+        cache
+            .get_or_load(WeightKey::expert(0, 2), reg(2), &source)
+            .unwrap();
+
+        let reads_before = source.reads.load(Ordering::Relaxed);
+        cache
+            .get_or_load(WeightKey::expert(0, 0), reg(0), &source)
+            .unwrap();
+        assert_eq!(source.reads.load(Ordering::Relaxed), reads_before);
     }
 }
