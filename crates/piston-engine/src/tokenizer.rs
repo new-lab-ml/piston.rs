@@ -112,6 +112,7 @@ impl Tokenizer {
             "<|end|>",
             "<|im_end|>",
             "<|eot_id|>",
+            "<end_of_turn>",
             "</s>",
             "<|endoftext|>",
         ] {
