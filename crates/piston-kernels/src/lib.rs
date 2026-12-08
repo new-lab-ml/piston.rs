@@ -14,5 +14,5 @@ pub use ops::{
     rmsnorm_batch, rope_inplace, rope_inplace_ext, softmax_inplace, swiglu_batch_fused,
     swiglu_inplace, top_k_softmax_routing,
 };
-pub use quant::{dequantize_row, mat_mat_mul, mat_vec_mul, vec_dot};
+pub use quant::{dequantize_row, is_supported_quant_type, mat_mat_mul, mat_vec_mul, vec_dot};
 pub use scratch::ScratchBuffer;

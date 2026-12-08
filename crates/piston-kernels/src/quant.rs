@@ -33,6 +33,33 @@ pub(crate) fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
     }
 }
 
+/// Returns `true` if `dequantize_row` / `vec_dot` / `mat_vec_mul` support `ty`.
+pub fn is_supported_quant_type(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::Bf16
+            | GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q8_0
+            | GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Iq4Xs
+    )
+}
+
+#[inline]
+fn read_bf16_le(bytes: &[u8]) -> f32 {
+    let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+    f32::from_bits((bits as u32) << 16)
+}
+
 /// Dequantizes a single row of `dst.len()` elements from GGML `ty` into `dst`.
 pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), KernelError> {
     let expected_bytes = ty
@@ -57,6 +84,15 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), K
                 dst[i] = read_f16_le(chunk);
             }
         }
+        GgmlType::Bf16 => {
+            for (i, chunk) in src[..dst.len() * 2].as_chunks::<2>().0.iter().enumerate() {
+                dst[i] = read_bf16_le(chunk);
+            }
+        }
+        GgmlType::Q4_0 => dequantize_q4_0(&src[..expected_bytes], dst)?,
+        GgmlType::Q4_1 => dequantize_q4_1(&src[..expected_bytes], dst)?,
+        GgmlType::Q5_0 => dequantize_q5_0(&src[..expected_bytes], dst)?,
+        GgmlType::Q5_1 => dequantize_q5_1(&src[..expected_bytes], dst)?,
         GgmlType::Q8_0 => {
             if !dst.len().is_multiple_of(32) {
                 return Err(KernelError::DimensionMismatch {
@@ -84,6 +120,201 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), K
     }
 
     Ok(())
+}
+
+fn check_block_align(len: usize, block: usize) -> Result<(), KernelError> {
+    if !len.is_multiple_of(block) {
+        return Err(KernelError::DimensionMismatch {
+            expected: len.next_multiple_of(block),
+            actual: len,
+        });
+    }
+    Ok(())
+}
+
+fn dequantize_q4_0(src: &[u8], dst: &mut [f32]) -> Result<(), KernelError> {
+    check_block_align(dst.len(), 32)?;
+    for (block, out) in src
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = read_f16_le(&block[0..2]);
+        for i in 0..16 {
+            let q = block[2 + i];
+            out[i] = d * ((q & 0x0F) as i32 - 8) as f32;
+            out[i + 16] = d * ((q >> 4) as i32 - 8) as f32;
+        }
+    }
+    Ok(())
+}
+
+fn dequantize_q4_1(src: &[u8], dst: &mut [f32]) -> Result<(), KernelError> {
+    check_block_align(dst.len(), 32)?;
+    for (block, out) in src
+        .as_chunks::<20>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = read_f16_le(&block[0..2]);
+        let m = read_f16_le(&block[2..4]);
+        for i in 0..16 {
+            let q = block[4 + i];
+            out[i] = d * (q & 0x0F) as f32 + m;
+            out[i + 16] = d * (q >> 4) as f32 + m;
+        }
+    }
+    Ok(())
+}
+
+fn dequantize_q5_0(src: &[u8], dst: &mut [f32]) -> Result<(), KernelError> {
+    check_block_align(dst.len(), 32)?;
+    for (block, out) in src
+        .as_chunks::<22>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = read_f16_le(&block[0..2]);
+        let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+        for j in 0..16 {
+            let xh0 = ((qh >> j) << 4) & 0x10;
+            let x0 = ((block[6 + j] as u32 & 0x0F) | xh0) as i32 - 16;
+            out[j] = d * x0 as f32;
+
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            let x1 = ((block[6 + j] as u32 >> 4) | xh1) as i32 - 16;
+            out[j + 16] = d * x1 as f32;
+        }
+    }
+    Ok(())
+}
+
+fn dequantize_q5_1(src: &[u8], dst: &mut [f32]) -> Result<(), KernelError> {
+    check_block_align(dst.len(), 32)?;
+    for (block, out) in src
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
+    {
+        let d = read_f16_le(&block[0..2]);
+        let m = read_f16_le(&block[2..4]);
+        let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        for j in 0..16 {
+            let xh0 = ((qh >> j) << 4) & 0x10;
+            let x0 = (block[8 + j] as u32 & 0x0F) | xh0;
+            out[j] = d * x0 as f32 + m;
+
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            let x1 = (block[8 + j] as u32 >> 4) | xh1;
+            out[j + 16] = d * x1 as f32 + m;
+        }
+    }
+    Ok(())
+}
+
+fn vec_dot_bf16(weights: &[u8], x: &[f32]) -> f32 {
+    weights
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(x.iter())
+        .map(|(c, &xv)| read_bf16_le(c) * xv)
+        .sum()
+}
+
+fn vec_dot_q4_0(weights: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (block, xv) in weights
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<32>().0.iter())
+    {
+        let d = read_f16_le(&block[0..2]);
+        let mut bsum = 0.0f32;
+        for i in 0..16 {
+            let q = block[2 + i];
+            bsum +=
+                ((q & 0x0F) as i32 - 8) as f32 * xv[i] + ((q >> 4) as i32 - 8) as f32 * xv[i + 16];
+        }
+        sum += d * bsum;
+    }
+    sum
+}
+
+fn vec_dot_q4_1(weights: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (block, xv) in weights
+        .as_chunks::<20>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<32>().0.iter())
+    {
+        let d = read_f16_le(&block[0..2]);
+        let m = read_f16_le(&block[2..4]);
+        let mut s_q = 0.0f32;
+        let mut s_x = 0.0f32;
+        for i in 0..16 {
+            let q = block[4 + i];
+            s_q += (q & 0x0F) as f32 * xv[i] + (q >> 4) as f32 * xv[i + 16];
+            s_x += xv[i] + xv[i + 16];
+        }
+        sum += d * s_q + m * s_x;
+    }
+    sum
+}
+
+fn vec_dot_q5_0(weights: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (block, xv) in weights
+        .as_chunks::<22>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<32>().0.iter())
+    {
+        let d = read_f16_le(&block[0..2]);
+        let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+        let mut bsum = 0.0f32;
+        for j in 0..16 {
+            let xh0 = ((qh >> j) << 4) & 0x10;
+            let x0 = ((block[6 + j] as u32 & 0x0F) | xh0) as i32 - 16;
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            let x1 = ((block[6 + j] as u32 >> 4) | xh1) as i32 - 16;
+            bsum += x0 as f32 * xv[j] + x1 as f32 * xv[j + 16];
+        }
+        sum += d * bsum;
+    }
+    sum
+}
+
+fn vec_dot_q5_1(weights: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (block, xv) in weights
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<32>().0.iter())
+    {
+        let d = read_f16_le(&block[0..2]);
+        let m = read_f16_le(&block[2..4]);
+        let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let mut s_q = 0.0f32;
+        let mut s_x = 0.0f32;
+        for j in 0..16 {
+            let xh0 = ((qh >> j) << 4) & 0x10;
+            let x0 = (block[8 + j] as u32 & 0x0F) | xh0;
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            let x1 = (block[8 + j] as u32 >> 4) | xh1;
+            s_q += x0 as f32 * xv[j] + x1 as f32 * xv[j + 16];
+            s_x += xv[j] + xv[j + 16];
+        }
+        sum += d * s_q + m * s_x;
+    }
+    sum
 }
 
 fn dequantize_q4_k(src: &[u8], dst: &mut [f32]) -> Result<(), KernelError> {
@@ -260,6 +491,11 @@ pub fn vec_dot(
     match ty {
         GgmlType::F32 => Ok(vec_dot_f32(&weights[..expected_bytes], x, simd)),
         GgmlType::F16 => Ok(vec_dot_f16_simd(&weights[..expected_bytes], x, simd)),
+        GgmlType::Bf16 => Ok(vec_dot_bf16(&weights[..expected_bytes], x)),
+        GgmlType::Q4_0 => Ok(vec_dot_q4_0(&weights[..expected_bytes], x)),
+        GgmlType::Q4_1 => Ok(vec_dot_q4_1(&weights[..expected_bytes], x)),
+        GgmlType::Q5_0 => Ok(vec_dot_q5_0(&weights[..expected_bytes], x)),
+        GgmlType::Q5_1 => Ok(vec_dot_q5_1(&weights[..expected_bytes], x)),
         GgmlType::Q8_0 => Ok(vec_dot_q8_0(&weights[..expected_bytes], x)),
         GgmlType::Q4K => Ok(vec_dot_q4_k(&weights[..expected_bytes], x)),
         GgmlType::Q5K => Ok(vec_dot_q5_k(&weights[..expected_bytes], x)),
@@ -1231,17 +1467,23 @@ mod tests {
         for (ty, bytes_len) in [
             (GgmlType::F32, 256 * 4),
             (GgmlType::F16, 256 * 2),
+            (GgmlType::Bf16, 256 * 2),
+            (GgmlType::Q4_0, 8 * 18),
+            (GgmlType::Q4_1, 8 * 20),
+            (GgmlType::Q5_0, 8 * 22),
+            (GgmlType::Q5_1, 8 * 24),
             (GgmlType::Q8_0, 8 * 34),
             (GgmlType::Q4K, 144),
             (GgmlType::Q5K, 176),
             (GgmlType::Q6K, 210),
             (GgmlType::Iq4Xs, 136),
         ] {
+            assert!(is_supported_quant_type(ty));
             let mut raw = vec![0u8; bytes_len];
             for (i, b) in raw.iter_mut().enumerate() {
                 *b = ((i * 37 + 13) % 256) as u8;
             }
-            // Set valid F16 scale(s) = 1.0 (0x3C00) so there are no NaNs/Infs.
+            // Set valid F16/BF16 scale(s) = 1.0 (0x3C00 / 0x3F80) so there are no NaNs/Infs.
             match ty {
                 GgmlType::F32 => {
                     for c in raw.as_chunks_mut::<4>().0.iter_mut() {
@@ -1251,6 +1493,33 @@ mod tests {
                 GgmlType::F16 => {
                     for c in raw.as_chunks_mut::<2>().0.iter_mut() {
                         c.copy_from_slice(&0x3C00u16.to_le_bytes());
+                    }
+                }
+                GgmlType::Bf16 => {
+                    for c in raw.as_chunks_mut::<2>().0.iter_mut() {
+                        c.copy_from_slice(&0x3F80u16.to_le_bytes());
+                    }
+                }
+                GgmlType::Q4_0 => {
+                    for c in raw.as_chunks_mut::<18>().0.iter_mut() {
+                        c[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                    }
+                }
+                GgmlType::Q4_1 => {
+                    for c in raw.as_chunks_mut::<20>().0.iter_mut() {
+                        c[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                        c[2..4].copy_from_slice(&0x3800u16.to_le_bytes());
+                    }
+                }
+                GgmlType::Q5_0 => {
+                    for c in raw.as_chunks_mut::<22>().0.iter_mut() {
+                        c[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                    }
+                }
+                GgmlType::Q5_1 => {
+                    for c in raw.as_chunks_mut::<24>().0.iter_mut() {
+                        c[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                        c[2..4].copy_from_slice(&0x3800u16.to_le_bytes());
                     }
                 }
                 GgmlType::Q8_0 => {
